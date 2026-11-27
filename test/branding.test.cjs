@@ -37,3 +37,8 @@ test("Package metadata and license are consistent with the fork", () => {
   assert.match(license, /GNU GENERAL PUBLIC LICENSE/);
   assert.match(license, /Version 3, 29 June 2007/);
 });
+
+
+test("the bundled settings plugin no longer offers external player discovery", () => {
+  assert.doesNotMatch(plugin, /app_settings_player_find|electronAPI\.player|name: "player_find"/);
+});

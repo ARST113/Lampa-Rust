@@ -1,0 +1,67 @@
+name: Windows build
+on:
+  push:
+    branches: [main, remove-external-players]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: JavaScript regression tests
+        shell: pwsh
+        run: |
+          $tests = @('test/branding.test.cjs', 'test/electron-api-compat.test.cjs')
+          $tests += @(Get-ChildItem test/player-compat/*.test.cjs | ForEach-Object FullName)
+          node --test @tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check src/plugin.js
+      - name: Restore exact verified libmpv binary
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = 'mpv-dev-x86_64-20261014-git-7c4f662c08.7z'
+          $cache = Join-Path $PWD '.cache/mpv'
+          New-Item -ItemType Directory -Force $cache | Out-Null
+          gh run download 38602995704 --repo zhongfly/mpv-winbuild --name $name --dir $cache
+          if ($LASTEXITCODE -ne 0) {
+            $zip = Join-Path $cache 'artifact.zip'
+            Invoke-WebRequest -Uri 'https://nightly.link/zhongfly/mpv-winbuild/actions/artifacts/11914584323.zip' -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $cache -Force
+          }
+          $archive = Get-ChildItem $cache -Recurse -File -Filter $name | Select-Object -First 1
+          if (!$archive) { throw 'Locked libmpv archive missing' }
+          if ((Get-FileHash $archive.FullName -Algorithm SHA256).Hash -ne 'c88b6c9cc368495dc4f8d66fec3b10f720d8a2bd6d7aa5d857bdda218393d174') { throw 'libmpv archive checksum mismatch' }
+          & 7z x $archive.FullName "-o$cache/extracted" -y
+          if ($LASTEXITCODE -ne 0) { throw 'libmpv archive extraction failed' }
+          $dll = Get-ChildItem "$cache/extracted" -Recurse -File -Filter 'libmpv-2.dll' | Select-Object -First 1
+          if (!$dll) { throw 'libmpv DLL missing' }
+          if ((Get-FileHash $dll.FullName -Algorithm SHA256).Hash -ne '13c9ea4260760058f506df2fd4bfe5fa82db14a9d1be4131acb35648141bf8a3') { throw 'libmpv DLL checksum mismatch' }
+          Copy-Item -LiteralPath $dll.FullName -Destination 'src-tauri/resources/libmpv-2.dll' -Force
+      - name: Install build dependencies
+        shell: pwsh
+        run: |
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          corepack enable
+          corepack yarn install --immutable
+      - name: Rust regression tests
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
+      - name: Build Windows installer
+        shell: pwsh
+        run: corepack yarn build:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lampa-Windows-x64-installer
+          path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error

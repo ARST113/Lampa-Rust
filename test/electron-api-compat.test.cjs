@@ -237,3 +237,21 @@ test("AndroidJS native requests return responses through Lampa callbacks", async
     { index: "7", callback: "complite", response: '{"Results":[]}' },
   ]);
 });
+
+
+test("legacy external player API is inert and never invokes native commands", async () => {
+  const { context } = setup({ invoke: async (command) => {
+    assert.fail("unexpected native command: " + command);
+  }});
+  const player = context.electronAPI.player;
+  assert.equal((await player.getAll()).length, 0);
+  assert.equal((await player.getAvailable()).length, 0);
+  assert.equal((await player.getAllWithDetails()).players.length, 0);
+  assert.equal(Object.keys(await player.findAll()).length, 0);
+  assert.equal(await player.getDefault(), null);
+  assert.equal(await player.find("vlc"), null);
+  assert.equal(await player.selectManual(), null);
+  assert.equal(await player.savePath("C:/Players/vlc.exe"), false);
+  assert.equal(await player.setDefault("vlc"), false);
+  assert.equal((await player.setDefaultAndSave("vlc")).success, false);
+});

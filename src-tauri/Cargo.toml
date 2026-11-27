@@ -1,6 +1,6 @@
 [package]
 name = "lampa-desktop"
-version = "1.6.0-ac3.24"
+version = "1.6.0-ac3.25"
 description = "Десктопное приложение-клиент для Lampa"
 authors = ["ARST113"]
 license = "GPL-3.0-or-later"

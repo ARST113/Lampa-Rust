@@ -526,17 +526,6 @@
         uk: "Введіть PIN-код",
       },
 
-      // Плееры
-      app_settings_player_find: {
-        ru: "Поиск и выбор плеера",
-        en: "Player search and selection",
-        uk: "Пошук і вибір плеєра",
-      },
-      app_settings_player_find_description: {
-        ru: "Нажмите, чтобы выбрать из найденных плееров в вашей системе.",
-        en: "Click to select from the found players in your system.",
-        uk: "Натисніть, щоб вибрати зі знайдених плеєрів у вашій системі.",
-      },
       app_settings_keyboard_section: {
         ru: "Выбор клавиатуры",
         en: "Keyboard selection",
@@ -742,79 +731,6 @@
         }, 0);
       },
     });
-    if (!Lampa.Platform.macOS()) {
-      Lampa.SettingsApi.addParam({
-        component: "player",
-        param: {
-          name: "player_find",
-          type: "button",
-        },
-        field: {
-          name: Lampa.Lang.translate("app_settings_player_find"),
-          description: Lampa.Lang.translate(
-            "app_settings_player_find_description",
-          ),
-        },
-        onChange: async () => {
-          Lampa.Loading.start(
-            () => {},
-            Lampa.Lang.translate("app_settings_player_find"),
-          );
-
-          const result = await window.electronAPI.player.getAllWithDetails();
-          Lampa.Loading.stop();
-
-          if (!result.success || result.players.length === 0) {
-            Lampa.Noty.show("Медиа плееры не найдены!", "error", 5000);
-            return;
-          }
-
-          // Используем встроенный Lampa.Select вместо кастомного модального окна
-          const items = [];
-          for (let i = 0; i < result.players.length; i++) {
-            const player = result.players[i];
-            items.push({
-              title: player.name,
-              subtitle: player.path,
-              value: player.id,
-              selected: player.isDefault,
-            });
-          }
-
-          Lampa.Select.show({
-            title: "Выберите плеер по умолчанию",
-            items: items,
-            onSelect: async (item) => {
-              Lampa.Loading.start(() => {}, `Выбор ${item.title}...`);
-
-              const saveResult =
-                await window.electronAPI.player.setDefaultAndSave(item.value);
-
-              Lampa.Loading.stop();
-
-              if (saveResult.success) {
-                Lampa.Noty.show(`Выбран плеер: ${item.title}`, "success", 3000);
-                Lampa.Settings.update();
-              } else {
-                Lampa.Noty.show("Ошибка при выборе плеера", "error", 3000);
-              }
-
-              Lampa.Controller.toggle("settings_component");
-            },
-            onBack: () => {
-              Lampa.Controller.toggle("settings_component");
-            },
-          });
-        },
-        onRender: function (element) {
-          setTimeout(function () {
-            var anchor = $('div[data-name="player_nw_path"]');
-            if (anchor.length) anchor.after(element);
-          }, 0);
-        },
-      });
-    }
-
     Promise.all([
       settingsManager.addToQueue({
         order: 3,
@@ -1404,77 +1320,6 @@
             });
           },
         });
-      if (!Lampa.Platform.macOS()) {
-        settingsManager.addToQueue({
-          component: "app_settings_player_find",
-          order: 5.5,
-          param: {
-            name: "player_find",
-            type: "button",
-          },
-          field: {
-            name: Lampa.Lang.translate("app_settings_player_find"),
-            description: Lampa.Lang.translate(
-              "app_settings_player_find_description",
-            ),
-          },
-          onChange: async () => {
-            Lampa.Loading.start(
-              () => {},
-              Lampa.Lang.translate("app_settings_player_find"),
-            );
-
-            const result = await window.electronAPI.player.getAllWithDetails();
-            Lampa.Loading.stop();
-
-            if (!result.success || result.players.length === 0) {
-              Lampa.Noty.show("Медиа плееры не найдены!", "error", 5000);
-              return;
-            }
-
-            // Используем встроенный Lampa.Select вместо кастомного модального окна
-            const items = [];
-            for (let i = 0; i < result.players.length; i++) {
-              const player = result.players[i];
-              items.push({
-                title: player.name,
-                subtitle: player.path,
-                value: player.id,
-                selected: player.isDefault,
-              });
-            }
-
-            Lampa.Select.show({
-              title: "Выберите плеер по умолчанию",
-              items: items,
-              onSelect: async (item) => {
-                Lampa.Loading.start(() => {}, `Выбор ${item.title}...`);
-
-                const saveResult =
-                  await window.electronAPI.player.setDefaultAndSave(item.value);
-
-                Lampa.Loading.stop();
-
-                if (saveResult.success) {
-                  Lampa.Noty.show(
-                    `Выбран плеер: ${item.title}`,
-                    "success",
-                    3000,
-                  );
-                  Lampa.Settings.update();
-                } else {
-                  Lampa.Noty.show("Ошибка при выборе плеера", "error", 3000);
-                }
-
-                Lampa.Controller.toggle("settings_component");
-              },
-              onBack: () => {
-                Lampa.Controller.toggle("settings_component");
-              },
-            });
-          },
-        });
-      }
       settingsManager.apply();
     });
 
