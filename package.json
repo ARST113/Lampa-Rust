@@ -1,0 +1,53 @@
+{
+  "name": "lampa-desktop",
+  "productName": "Lampa",
+  "version": "1.6.0-ac3.24",
+  "description": "Десктопное приложение-клиент для Lampa",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ARST113/Lampa-Rust"
+  },
+  "desktopName": "lampa-desktop",
+  "engines": {
+    "node": ">=24.0.0 <25.0.0",
+    "npm": "please-use-yarn",
+    "yarn": ">= 4.0.0"
+  },
+  "scripts": {
+    "start": "tauri dev",
+    "dev": "tauri dev",
+    "build:win": "tauri build --bundles nsis --target x86_64-pc-windows-msvc",
+    "build:android": "tauri android build --apk --target aarch64",
+    "android:dev": "tauri android dev --target aarch64",
+    "lint": "yarn lint:eslint && yarn lint:prettier",
+    "lint:eslint": "eslint .",
+    "lint:prettier": "prettier . --check",
+    "lintfix": "eslint . --fix && prettier --write --list-different .",
+    "release:changelog": "commit-and-tag-version",
+    "release": "yarn release:changelog && git push --follow-tags origin $CI_COMMIT_REF_NAME",
+    "generate-icons": "node scripts/generate-icons.js"
+  },
+  "commit-and-tag-version": {
+    "scripts": {
+      "postchangelog": "yarn lintfix"
+    }
+  },
+  "dependencies": {
+    "which": "7.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "9.39.4",
+    "@tauri-apps/cli": "2.12.6",
+    "commit-and-tag-version": "12.7.3",
+    "eslint": "9.39.4",
+    "eslint-config-prettier": "10.1.8",
+    "globals": "17.11.0",
+    "prettier": "3.9.6"
+  },
+  "author": {
+    "name": "ARST113",
+    "url": "https://github.com/ARST113/Lampa-Rust"
+  },
+  "license": "GPL-3.0-or-later",
+  "packageManager": "yarn@4.9.4"
+}

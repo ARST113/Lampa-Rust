@@ -1,0 +1,58 @@
+LAMPA WINDOWS NATIVE PLAYER - THIRD-PARTY NOTICES AND PROVENANCE
+=================================================================
+
+Bundled binary
+--------------
+File: libmpv-2.dll (Windows x64)
+Size: 121,889,792 bytes
+SHA-256: 13c9ea4260760058f506df2fd4bfe5fa82db14a9d1be4131acb35648141bf8a3
+
+Locked upstream package
+-----------------------
+Builder: zhongfly/mpv-winbuild (GPL build with FFmpeg)
+Project: https://github.com/zhongfly/mpv-winbuild
+Release tag recorded by the supplied lock: 2026-10-14-7c4f662c08
+Archive: mpv-dev-x86_64-20261014-git-7c4f662c08.7z
+Archive SHA-256: c88b6c9cc368495dc4f8d66fec3b10f720d8a2bd6d7aa5d857bdda218393d174
+
+The recorded release asset was no longer available (HTTP 404). The exact
+archive was obtained from the matching GitHub Actions artifact, without
+substituting another tag or build:
+Run: https://github.com/zhongfly/mpv-winbuild/actions/runs/38602995704
+Artifact ID: 11914584323
+Artifact name: mpv-dev-x86_64-20261014-git-7c4f662c08.7z
+
+The archive hash above was verified before extraction. Only libmpv-2.dll was
+copied into the project resources; existing binaries were not overwritten.
+The DLL contains mpv, FFmpeg and their linked dependencies. Version strings
+and decoder availability are probed at runtime from libmpv itself rather than
+claimed solely from the archive name.
+
+Components and licenses
+-----------------------
+- mpv / libmpv: GPL-2.0-or-later. Source and license at the bundled revision:
+  https://github.com/mpv-player/mpv/tree/7c4f662c088d55fdb4f7049e9226de061ecad8c5
+  Reported by libmpv: mpv v0.41.0-1174-g7c4f662c0
+- FFmpeg (including libavcodec): LGPL-2.1-or-later by default; GPL components
+  and --enable-gpl/--enable-version3 builds can require GPL-2.0-or-later or
+  GPL-3.0-or-later. Reported by libmpv: N-127529-g21441b340. Source and license terms:
+  https://github.com/FFmpeg/FFmpeg/tree/21441b340
+  https://ffmpeg.org/legal.html
+- Build scripts, patches and recipes for linked dependencies:
+  https://github.com/zhongfly/mpv-winbuild/tree/8a39c5134b8e16f104ee56a5d85e36a592ad9477
+  https://github.com/shinchiro/mpv-winbuild-cmake/tree/1f8d2e76255abc48f0456d9be99b4cab9c6566e6
+  https://github.com/zhongfly/mpv-winbuild/actions/runs/38602995704/job/115986728406
+
+Adapted code
+------------
+The minimal libmpv client binding and integration approach were adapted from
+the locally supplied Lampyris Windows implementation:
+Lampyris: GPL-3.0-or-later, https://github.com/polons123/lampyris
+Reference: https://github.com/polons123/lampyris/tree/main/windows/src
+License text: https://github.com/polons123/lampyris/blob/main/LICENSE
+
+Compatibility and distribution
+------------------------------
+Lampa Rust is distributed under GPL-3.0-or-later. Source for each Windows
+installer is available from its release tag:
+https://github.com/ARST113/Lampa-Rust/releases

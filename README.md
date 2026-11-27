@@ -1,0 +1,29 @@
+# Lampa Rust
+
+Неофициальный клиент Lampa для Windows x64. Приложение написано на Rust с Tauri и WebView2. Встроенный плеер на libmpv поддерживает переключение звуковых дорожек и субтитров.
+
+## Установка
+
+Откройте [GitHub Releases](https://github.com/ARST113/Lampa-Rust/releases) и скачайте установщик Windows x64 с окончанием `-setup.exe`. После запуска укажите адрес своего интерфейса Lampa.
+
+## Сборка Windows x64
+
+Понадобятся Rust stable с целью `x86_64-pc-windows-msvc`, Microsoft C++ Build Tools с Windows SDK, Node.js 24 и Yarn 4.9.4.
+
+1. Поместите `libmpv-2.dll` в `src-tauri/resources/`. Версия, исходники, ссылка на сборку и SHA-256 указаны в [уведомлении о libmpv](src-tauri/resources/MPV-FFMPEG-NOTICES.txt).
+2. В корне проекта выполните:
+
+   ```powershell
+   corepack yarn install --immutable
+   corepack yarn build:win
+   ```
+
+3. Установщик появится в `src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/`.
+
+Тесты совместимости запускаются командой `node --test test/branding.test.cjs test/electron-api-compat.test.cjs test/player-compat/*.test.cjs`.
+
+## Авторство и лицензии
+
+Rust-версия распространяется под [GPL-3.0-or-later](LICENSE). Исходная основа проекта — [Kolovatoff/lampa-desktop](https://github.com/Kolovatoff/lampa-desktop). Для файлов из прежней версии сохранён [текст GPL версии 2](LICENSES/GPL-2.0.txt). Привязка к API libmpv адаптирована из [Lampyris](https://github.com/polons123/lampyris) под GPL-3.0-or-later. Условия сторонних компонентов указаны в их уведомлениях.
+
+В репозитории также есть исходники для Android. Для сборки Android требуются отдельные бинарные зависимости, описанные в [уведомлении об Android-плеере](src-tauri/android-player/NOTICE.txt).
