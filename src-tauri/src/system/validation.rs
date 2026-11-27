@@ -1,6 +1,5 @@
-use crate::system::models::{PlayerId, PlayerSpec, PLAYER_SPECS};
 use crate::system::paths::{
-    canonical_user_directory, canonical_user_file, display_path, is_media_file, validate_path_text,
+    canonical_user_directory, validate_path_text,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -20,7 +19,6 @@ pub(crate) enum SubtitleTool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolKind {
-    Media,
     Subtitle(SubtitleTool),
 }
 
@@ -36,11 +34,6 @@ impl AllowedTool {
         let kind = match name.as_str() {
             "ffmpeg" => ToolKind::Subtitle(SubtitleTool::Ffmpeg),
             "ffprobe" => ToolKind::Subtitle(SubtitleTool::Ffprobe),
-            "vlc" | "mpv" | "mpc-hc" | "mpc-hc64" | "mpc-be" | "mpc-be64" | "mpc-qt"
-            | "mpc-qt64" | "kmplayer" | "kmplayer64" | "potplayer" | "potplayermini"
-            | "potplayermini64" | "smplayer" | "kodi" | "gom" | "gom64" | "wmplayer" | "iina"
-            | "elmedia player" | "movist" | "infuse" | "senplayer" | "celluloid" | "haruna"
-            | "dragon" | "parole" | "5kplayer" | "zplayer" | "quicktime player" => ToolKind::Media,
             _ => return None,
         };
         Some(Self { name, kind })
@@ -75,49 +68,6 @@ pub(crate) fn valid_process_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-pub(crate) fn player_spec_for_executable(path: &Path) -> Option<&'static PlayerSpec> {
-    let name = path.file_name()?.to_string_lossy();
-    PLAYER_SPECS.iter().find(|spec| {
-        spec.executables.iter().any(|candidate| {
-            let matches = candidate.eq_ignore_ascii_case(&name);
-            #[cfg(windows)]
-            {
-                matches && candidate.to_ascii_lowercase().ends_with(".exe")
-            }
-            #[cfg(not(windows))]
-            {
-                matches && !candidate.to_ascii_lowercase().ends_with(".exe")
-            }
-        })
-    })
-}
-
-pub(crate) fn validate_player_executable(
-    value: &str,
-) -> Result<(&'static PlayerSpec, PathBuf), String> {
-    validate_path_text(value)?;
-    let path = std::fs::canonicalize(value).map_err(|_| "Плеер не найден".to_owned())?;
-    if !path.is_file() {
-        return Err("Указанный путь не является файлом плеера".to_owned());
-    }
-    let spec = player_spec_for_executable(&path)
-        .ok_or_else(|| "Разрешены только известные исполняемые файлы плееров".to_owned())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::metadata(&path)
-            .map_err(|_| "Не удалось проверить плеер".to_owned())?
-            .permissions()
-            .mode()
-            & 0o111
-            != 0;
-        if !executable {
-            return Err("Файл плеера не является исполняемым".to_owned());
-        }
-    }
-    Ok((spec, path))
 }
 
 pub(crate) fn validate_tool_command(value: &str) -> Result<(), String> {
@@ -185,191 +135,12 @@ pub(crate) fn validate_http_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-pub(crate) fn validate_media_target(value: &str, roots: &[PathBuf]) -> Result<(), String> {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        validate_http_url(value).map(|_| ())
-    } else if Path::new(value).is_absolute() {
-        let path = canonical_user_file(value, roots)?;
-        if !is_media_file(&path) {
-            return Err("Разрешены только медиафайлы и субтитры".to_owned());
-        }
-        Ok(())
-    } else {
-        Err("Нужен HTTP(S)-URL или абсолютный путь к медиафайлу".to_owned())
-    }
-}
-
 fn validate_nonnegative_number(value: &str, maximum: f64) -> Result<(), String> {
     let number = value
         .parse::<f64>()
         .map_err(|_| "Некорректное число".to_owned())?;
     if !number.is_finite() || number < 0.0 || number > maximum {
         return Err("Число вне допустимого диапазона".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_media_option(name: &str, value: Option<&str>, roots: &[PathBuf]) -> Result<(), String> {
-    match name {
-        "--fullscreen"
-        | "--no-fullscreen"
-        | "--quiet"
-        | "--mute"
-        | "--no-mute"
-        | "--loop"
-        | "--no-loop"
-        | "--play-and-exit"
-        | "--no-playlist-enqueue"
-        | "--no-one-instance"
-        | "--one-instance"
-        | "--no-video-title-show"
-        | "--video-title-show" => {
-            if value.is_some() {
-                return Err("Этот параметр не принимает значение".to_owned());
-            }
-            Ok(())
-        }
-        "--start" | "--start-time" | "--stop" | "--length" => {
-            let value = value.ok_or_else(|| "Отсутствует значение параметра".to_owned())?;
-            validate_nonnegative_number(value, 604_800.0)
-        }
-        "--volume" => {
-            let value = value.ok_or_else(|| "Отсутствует значение параметра".to_owned())?;
-            let volume = value
-                .parse::<u32>()
-                .map_err(|_| "Некорректная громкость".to_owned())?;
-            if volume > 200 {
-                return Err("Громкость вне допустимого диапазона".to_owned());
-            }
-            Ok(())
-        }
-        "--speed" => {
-            let value = value.ok_or_else(|| "Отсутствует значение параметра".to_owned())?;
-            let speed = value
-                .parse::<f64>()
-                .map_err(|_| "Некорректная скорость".to_owned())?;
-            if !speed.is_finite() || !(0.1..=4.0).contains(&speed) {
-                return Err("Скорость вне допустимого диапазона".to_owned());
-            }
-            Ok(())
-        }
-        "--aspect-ratio" => {
-            let value = value.ok_or_else(|| "Отсутствует значение параметра".to_owned())?;
-            let mut parts = value.split(':');
-            let width = parts.next().and_then(|part| part.parse::<u32>().ok());
-            let height = parts.next().and_then(|part| part.parse::<u32>().ok());
-            if width.unwrap_or(0) == 0 || height.unwrap_or(0) == 0 || parts.next().is_some() {
-                return Err("Некорректное соотношение сторон".to_owned());
-            }
-            Ok(())
-        }
-        "--sub-file" => {
-            let value = value.ok_or_else(|| "Отсутствует путь к субтитрам".to_owned())?;
-            validate_media_target(value, roots)
-        }
-        _ => Err("Параметр плеера не входит в allowlist".to_owned()),
-    }
-}
-
-#[cfg(windows)]
-fn validate_mpc_start_position(value: &str) -> Result<(), String> {
-    let components = value.split(':').collect::<Vec<_>>();
-    if components.len() != 3
-        || components
-            .iter()
-            .any(|part| part.is_empty() || !part.bytes().all(|ch| ch.is_ascii_digit()))
-    {
-        return Err("Начальная позиция должна иметь формат hh:mm:ss".to_owned());
-    }
-    let hours = components[0]
-        .parse::<u32>()
-        .map_err(|_| "Некорректные часы".to_owned())?;
-    let minutes = components[1]
-        .parse::<u32>()
-        .map_err(|_| "Некорректные минуты".to_owned())?;
-    let seconds = components[2]
-        .parse::<u32>()
-        .map_err(|_| "Некорректные секунды".to_owned())?;
-    if minutes >= 60
-        || seconds >= 60
-        || (hours as u64 * 3600 + minutes as u64 * 60 + seconds as u64) > 604_800
-    {
-        return Err("Начальная позиция вне допустимого диапазона".to_owned());
-    }
-    Ok(())
-}
-
-fn validate_media_args(
-    tool: &AllowedTool,
-    args: &[String],
-    roots: &[PathBuf],
-) -> Result<(), String> {
-    let mut index = 0;
-    while index < args.len() {
-        let argument = &args[index];
-        if argument.is_empty() {
-            return Err("Пустые аргументы запрещены".to_owned());
-        }
-        if let Some(rest) = argument.strip_prefix("--") {
-            if rest.is_empty() || rest == "-" {
-                return Err("Некорректный параметр".to_owned());
-            }
-            if let Some((name, value)) = rest.split_once('=') {
-                if name == "start-time" && tool.name != "vlc" {
-                    return Err("--start-time разрешён только для VLC".to_owned());
-                }
-                validate_media_option(&format!("--{name}"), Some(value), roots)?;
-            } else {
-                let name = format!("--{rest}");
-                if name == "--start-time" && tool.name != "vlc" {
-                    return Err("--start-time разрешён только для VLC".to_owned());
-                }
-                let inline_value = matches!(
-                    name.as_str(),
-                    "--start"
-                        | "--start-time"
-                        | "--stop"
-                        | "--length"
-                        | "--volume"
-                        | "--speed"
-                        | "--aspect-ratio"
-                        | "--sub-file"
-                );
-                let value = if inline_value {
-                    index += 1;
-                    args.get(index).map(String::as_str)
-                } else {
-                    None
-                };
-                validate_media_option(&name, value, roots)?;
-            }
-        } else if argument.starts_with('-') {
-            return Err("Короткие параметры плеера не входят в allowlist".to_owned());
-        } else {
-            #[cfg(windows)]
-            if argument == "/startpos" {
-                if !matches!(
-                    tool.name.as_str(),
-                    "mpc-hc" | "mpc-hc64" | "mpc-be" | "mpc-be64"
-                ) {
-                    return Err("/startpos разрешён только для MPC-HC/MPC-BE".to_owned());
-                }
-                index += 1;
-                validate_mpc_start_position(
-                    args.get(index)
-                        .ok_or_else(|| "Не указана позиция /startpos".to_owned())?,
-                )?;
-                index += 1;
-                continue;
-            }
-            #[cfg(windows)]
-            if matches!(argument.as_str(), "/play" | "/fullscreen" | "/close") {
-                index += 1;
-                continue;
-            }
-            validate_media_target(argument, roots)?;
-        }
-        index += 1;
     }
     Ok(())
 }
@@ -575,7 +346,7 @@ fn validate_subtitle_args(tool: SubtitleTool, args: &[String]) -> Result<(), Str
 pub(crate) fn validate_tool_args(
     tool: &AllowedTool,
     args: &[String],
-    roots: &[PathBuf],
+    _roots: &[PathBuf],
 ) -> Result<(), String> {
     if args.len() > MAX_ARGS {
         return Err("Слишком много аргументов".to_owned());
@@ -595,7 +366,6 @@ pub(crate) fn validate_tool_args(
         }
     }
     match tool.kind {
-        ToolKind::Media => validate_media_args(tool, args, roots),
         ToolKind::Subtitle(tool) => validate_subtitle_args(tool, args),
     }
 }
@@ -669,157 +439,6 @@ pub(crate) fn validate_spawn_options(
     Ok(cwd)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExternalTarget {
-    Http(Url),
-    Link(Url),
-    Content(String),
-    Local(PathBuf),
-}
-
-impl ExternalTarget {
-    pub(crate) fn normalized(&self) -> String {
-        match self {
-            Self::Http(url) | Self::Link(url) => url.to_string(),
-            Self::Content(uri) => uri.clone(),
-            Self::Local(path) => display_path(path),
-        }
-    }
-
-    pub(crate) fn is_content(&self) -> bool {
-        matches!(self, Self::Content(_))
-    }
-}
-
-pub(crate) fn parse_external_target(
-    value: &str,
-    android: bool,
-    roots: &[PathBuf],
-) -> Result<ExternalTarget, String> {
-    let value = value.trim();
-    if value.len() > MAX_URL_LENGTH && !Path::new(value).is_absolute() {
-        return Err("Слишком длинный URL".to_owned());
-    }
-    if Path::new(value).is_absolute() {
-        if android {
-            return Err("На Android передайте content:// URI, выбранный пользователем".to_owned());
-        }
-        let path = canonical_user_file(value, roots)?;
-        if !is_media_file(&path) {
-            return Err("Разрешены только медиафайлы и субтитры".to_owned());
-        }
-        return Ok(ExternalTarget::Local(path));
-    }
-    if value
-        .chars()
-        .any(|character| character.is_control() || character.is_whitespace())
-    {
-        return Err("URL содержит недопустимые символы".to_owned());
-    }
-    if value.starts_with("content://") {
-        if !android {
-            return Err("content:// поддерживается только на Android".to_owned());
-        }
-        let uri = Url::parse(value).map_err(|_| "Некорректный content URI".to_owned())?;
-        if uri.scheme() != "content"
-            || uri.host_str().is_none()
-            || !uri.username().is_empty()
-            || uri.password().is_some()
-            || uri.port().is_some()
-            || uri.path().is_empty()
-            || uri.path() == "/"
-            || uri.fragment().is_some()
-        {
-            return Err("Некорректный content URI".to_owned());
-        }
-        return Ok(ExternalTarget::Content(value.to_owned()));
-    }
-    let url = Url::parse(value).map_err(|_| "Нужен URL или абсолютный путь".to_owned())?;
-    match url.scheme() {
-        "http" | "https" => validate_http_url(value).map(ExternalTarget::Http),
-        "mailto" => {
-            if url.path().is_empty() || url.host_str().is_some() {
-                return Err("Некорректный mailto URL".to_owned());
-            }
-            Ok(ExternalTarget::Link(url))
-        }
-        "tel" | "sms" => {
-            if url.path().is_empty()
-                || !url
-                    .path()
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b',' | b';'))
-            {
-                return Err("Некорректный телефонный URL".to_owned());
-            }
-            Ok(ExternalTarget::Link(url))
-        }
-        "magnet" => {
-            let valid = url.query_pairs().any(|(key, value)| {
-                key == "xt"
-                    && (value.starts_with("urn:btih:") || value.starts_with("urn:sha1:"))
-                    && value.len() > 9
-            });
-            if !valid {
-                return Err("Некорректный magnet URL".to_owned());
-            }
-            Ok(ExternalTarget::Link(url))
-        }
-        _ => Err("Эта схема URL запрещена".to_owned()),
-    }
-}
-
-pub(crate) fn validate_mime_type(value: &str) -> Result<(), String> {
-    if value.len() > 127 || !value.is_ascii() {
-        return Err("Некорректный MIME-тип".to_owned());
-    }
-    let allowed = matches!(
-        value,
-        "video/*"
-            | "video/mp4"
-            | "video/x-matroska"
-            | "video/webm"
-            | "video/mpeg"
-            | "video/quicktime"
-            | "video/3gpp"
-            | "audio/*"
-            | "audio/mpeg"
-            | "audio/mp4"
-            | "audio/ogg"
-            | "audio/wav"
-            | "audio/flac"
-            | "application/x-subrip"
-            | "text/vtt"
-            | "text/plain"
-            | "application/octet-stream"
-    );
-    if !allowed {
-        return Err("Этот MIME-тип запрещён".to_owned());
-    }
-    Ok(())
-}
-
-pub(crate) fn infer_mime_type(path: &Path) -> &'static str {
-    let extension = path
-        .extension()
-        .map(|value| value.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    match extension.as_str() {
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "m4v" | "mp4" | "mov" => "video/mp4",
-        "mpeg" | "mpg" => "video/mpeg",
-        "srt" => "application/x-subrip",
-        "vtt" => "text/vtt",
-        "mp3" => "audio/mpeg",
-        "m4a" | "aac" => "audio/mp4",
-        "ogg" | "opus" => "audio/ogg",
-        "wav" => "audio/wav",
-        "flac" => "audio/flac",
-        _ => "application/octet-stream",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,32 +484,13 @@ mod tests {
     }
 
     #[test]
-    fn only_known_media_and_subtitle_tools_are_allowed() {
-        for value in [
-            "vlc",
-            "mpv",
-            "mpc-hc64.exe",
-            "ffmpeg",
-            "ffprobe.exe",
-            "iina",
-        ] {
-            assert!(AllowedTool::from_name(value).is_some(), "rejected {value}");
+    fn only_subtitle_tools_are_allowed() {
+        for name in ["ffmpeg", "ffprobe.exe"] {
+            assert!(AllowedTool::from_name(name).is_some());
         }
-        for value in [
-            "cmd",
-            "cmd.exe",
-            "powershell",
-            "pwsh",
-            "sh",
-            "bash",
-            "node",
-            "python",
-            "torrserver",
-            "vlc.bat",
-        ] {
-            assert!(AllowedTool::from_name(value).is_none(), "accepted {value}");
+        for name in ["vlc", "mpv", "mpc-hc64.exe", "mpc-be", "potplayer", "iina", "cmd", "powershell", "torrserver", "vlc.bat"] {
+            assert!(AllowedTool::from_name(name).is_none(), "accepted {name}");
         }
-        assert!(validate_tool_command("C:\\Tools\\vlc.exe --help").is_err());
     }
 
     #[test]
@@ -953,80 +553,6 @@ mod tests {
     }
 
     #[test]
-    fn media_player_arguments_reject_scripts_and_unknown_options() {
-        let tool = AllowedTool::from_name("mpv").unwrap();
-        for argument in [
-            "--script=evil.lua",
-            "--config=evil.conf",
-            "--plugin-path=x",
-            "--input-ipc-server=x",
-            "-bad",
-        ] {
-            assert!(validate_tool_args(&tool, &[argument.to_owned()], &[]).is_err());
-        }
-        assert!(validate_tool_args(
-            &tool,
-            &[
-                "--fullscreen".to_owned(),
-                "--volume".to_owned(),
-                "50".to_owned(),
-                "https://example.com/a".to_owned()
-            ],
-            &[]
-        )
-        .is_ok());
-    }
-
-    #[test]
-    fn vlc_seek_argument_is_allowed_only_with_valid_seconds() {
-        let vlc = AllowedTool::from_name("vlc").unwrap();
-        let mpv = AllowedTool::from_name("mpv").unwrap();
-        let media = "https://example.com/media.mkv".to_owned();
-        for start in ["--start-time=42.5", "--start-time=604800"] {
-            assert!(validate_tool_args(&vlc, &[media.clone(), start.into()], &[]).is_ok());
-            assert!(validate_tool_args(&mpv, &[media.clone(), start.into()], &[]).is_err());
-        }
-        for bad in [
-            "--start-time=-1",
-            "--start-time=NaN",
-            "--start-time=604801",
-            "--start-time=;cmd",
-        ] {
-            assert!(validate_tool_args(&vlc, &[media.clone(), bad.into()], &[]).is_err());
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn mpc_start_position_accepts_hms_and_rejects_malformed_or_non_mpc_flags() {
-        let media = "https://example.com/media.mkv".to_owned();
-        for name in ["mpc-hc64", "mpc-be"] {
-            let mpc = AllowedTool::from_name(name).unwrap();
-            assert!(validate_tool_args(
-                &mpc,
-                &[media.clone(), "/startpos".into(), "01:02:03".into()],
-                &[]
-            )
-            .is_ok());
-            for bad in ["01:02:60", "1:2", "999:59:59", "-1:00:00"] {
-                assert!(validate_tool_args(
-                    &mpc,
-                    &[media.clone(), "/startpos".into(), bad.into()],
-                    &[]
-                )
-                .is_err());
-            }
-        }
-        let vlc = AllowedTool::from_name("vlc").unwrap();
-        assert!(validate_tool_args(
-            &vlc,
-            &[media.clone(), "/startpos".into(), "00:00:42".into()],
-            &[]
-        )
-        .is_err());
-    }
-
-    #[test]
     fn spawn_options_do_not_accept_node_shell_features() {
         let roots = Vec::new();
         let shell: SpawnOptions =
@@ -1062,61 +588,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn external_protocols_are_allowlisted_and_content_is_android_only() {
-        let roots = Vec::new();
-        for value in [
-            "https://example.com",
-            "mailto:user@example.com",
-            "tel:+1234",
-            "magnet:?xt=urn:btih:abcdef",
-        ] {
-            assert!(
-                parse_external_target(value, false, &roots).is_ok(),
-                "rejected {value}"
-            );
-        }
-        for value in [
-            "javascript:alert(1)",
-            "file:///etc/passwd",
-            "data:text/html,x",
-            "ms-msdt:",
-            "custom:run",
-        ] {
-            assert!(
-                parse_external_target(value, false, &roots).is_err(),
-                "accepted {value}"
-            );
-        }
-        assert!(
-            parse_external_target("content://media/external/video/media/1", false, &roots).is_err()
-        );
-        assert!(
-            parse_external_target("content://media/external/video/media/1", true, &roots).is_ok()
-        );
-        assert!(parse_external_target("content:///missing-authority", true, &roots).is_err());
-    }
-
-    #[test]
-    fn external_local_files_must_be_media_inside_user_roots() {
-        let temp = tempfile::tempdir().unwrap();
-        let roots = vec![temp.path().canonicalize().unwrap()];
-        let media = temp.path().join("my movie.mkv");
-        std::fs::write(&media, b"not read by validation").unwrap();
-        let text = temp.path().join("secret.txt");
-        std::fs::write(&text, b"secret").unwrap();
-        assert!(matches!(
-            parse_external_target(media.to_str().unwrap(), false, &roots),
-            Ok(ExternalTarget::Local(_))
-        ));
-        assert!(parse_external_target(text.to_str().unwrap(), false, &roots).is_err());
-        assert!(parse_external_target(media.to_str().unwrap(), true, &roots).is_err());
-    }
-
-    #[test]
-    fn player_id_validation_rejects_paths_and_case_variants() {
-        assert_eq!(PlayerId::parse("mpv"), Some(PlayerId::Mpv));
-        assert_eq!(PlayerId::parse("mpc-hc"), None);
-        assert_eq!(PlayerId::parse("../vlc"), None);
-    }
 }

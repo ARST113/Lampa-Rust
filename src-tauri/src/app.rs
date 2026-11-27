@@ -49,17 +49,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             system::folder_open_trusted,
             system::fs_exists_sync_trusted,
             system::child_process_spawn_trusted,
-            player_windows::player_get_all_trusted,
-            player_windows::player_get_default_trusted,
-            player_windows::player_set_default_trusted,
-            player_windows::player_find_trusted,
-            player_windows::player_find_all_trusted,
-            player_windows::player_select_manual_trusted,
-            player_windows::player_save_path_trusted,
-            player_windows::player_get_available_trusted,
-            player_windows::player_get_all_with_details_trusted,
-            player_windows::player_set_default_and_save_trusted,
-            player_windows::external_player_launch_trusted,
             #[cfg(target_os = "windows")]
             player_windows::native_player_play_trusted,
             #[cfg(target_os = "windows")]

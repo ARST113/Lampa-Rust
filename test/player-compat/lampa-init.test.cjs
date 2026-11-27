@@ -18,13 +18,16 @@ function nativePlays(harness) {
   );
 }
 
-test("defaults fill only missing keys and preserve profiles and player choice", (t) => {
+test("defaults migrate external player choice without altering profiles", (t) => {
   const harness = setup(t, {
     load: false,
     storage: {
       platform: "electron",
       device_name: "Saved TV",
       player_torrent: "other",
+      player_nw_path: "C:/Players/vlc.exe",
+      defaultPlayer: "vlc",
+      player_innner: "other",
       profile: "family",
       "profile.family.position": "42",
     },
@@ -35,14 +38,20 @@ test("defaults fill only missing keys and preserve profiles and player choice", 
     player_torrent: "other",
     poster: "keep-poster",
   };
-  const before = harness.storage.snapshot();
   harness.load("contract.js", "lampa-init.js");
 
-  assert.deepEqual(harness.storage.snapshot(), before);
+  assert.deepEqual(harness.storage.snapshot(), {
+    platform: "electron",
+    device_name: "Saved TV",
+    player_torrent: "inner",
+    player_innner: "inner",
+    profile: "family",
+    "profile.family.position": "42",
+  });
   assert.deepEqual(plain(harness.window.LampaCompatInitializer.defaults()), {
     platform: "electron",
     device_name: "Saved TV",
-    player_torrent: "other",
+    player_torrent: "inner",
     poster: "keep-poster",
   });
   assert.equal(harness.window.electronAPI.toggleFullscreenCalls, 0);

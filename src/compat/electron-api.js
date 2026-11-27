@@ -295,18 +295,19 @@
       onStream: (callback) => subscribe("desktop-subtitles-stream", callback),
       onData: (callback) => subscribe("desktop-subtitles-data", callback),
     },
+    // Legacy callers may enumerate players, but no external executable can
+    // be discovered, selected, saved or launched through this compatibility API.
     player: {
-      getAll: () => invoke("player_get_all"),
-      getDefault: () => invoke("player_get_default"),
-      setDefault: (playerId) => invoke("player_set_default", { playerId }),
-      find: (playerId) => invoke("player_find", { playerId }),
-      findAll: () => invoke("player_find_all"),
-      selectManual: () => invoke("player_select_manual"),
-      savePath: (path) => invoke("player_save_path", { playerPath: path }),
-      getAvailable: () => invoke("player_get_available"),
-      getAllWithDetails: () => invoke("player_get_all_with_details"),
-      setDefaultAndSave: (playerId) =>
-        invoke("player_set_default_and_save", { playerId }),
+      getAll: async () => [],
+      getDefault: async () => null,
+      setDefault: async () => false,
+      find: async () => null,
+      findAll: async () => ({}),
+      selectManual: async () => null,
+      savePath: async () => false,
+      getAvailable: async () => [],
+      getAllWithDetails: async () => ({ success: true, players: [] }),
+      setDefaultAndSave: async () => ({ success: false }),
     },
   };
 

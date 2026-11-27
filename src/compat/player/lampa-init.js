@@ -54,12 +54,6 @@
     }
   }
 
-  function playerSelection(value) {
-    if (value === "innner" || value === "inner") return "inner";
-    if (value === "other") return "other";
-    return null;
-  }
-
   function detectDeviceName() {
     var navigator = root.navigator || {};
     if (
@@ -81,20 +75,6 @@
       ? root.app_init_defaults
       : {};
     var storedDevice = readStorage("device_name");
-    var storedPlayer =
-      playerSelection(readStorage("player_torrent")) ||
-      playerSelection(readStorage("player_innner"));
-    var requestedPlayer = playerSelection(
-      configured.playerTorrent !== undefined
-        ? configured.playerTorrent
-        : configured.player_torrent,
-    );
-    var selectedPlayer =
-      requestedPlayer ||
-      playerSelection(existing.player_torrent) ||
-      playerSelection(existing.player_innner) ||
-      storedPlayer ||
-      "inner";
     var deviceName =
       existing.device_name ||
       configured.deviceName ||
@@ -103,14 +83,25 @@
 
     if (!existing.platform) existing.platform = configured.platform || "tauri";
     if (!existing.device_name) existing.device_name = deviceName;
-    if (!playerSelection(existing.player_torrent)) {
-      existing.player_torrent = selectedPlayer;
-    }
+    existing.player_torrent = "inner";
+    if (existing.player_innner === "other") existing.player_innner = "inner";
     root.app_init_defaults = existing;
 
     writeDefault("platform", existing.platform);
     writeDefault("device_name", existing.device_name);
-    writeDefault("player_torrent", selectedPlayer);
+    // Migrate only obsolete playback preferences; never reset profiles or history.
+    try {
+      if (root.localStorage) {
+        root.localStorage.setItem("player_torrent", "inner");
+        if (root.localStorage.getItem("player_innner") === "other") {
+          root.localStorage.setItem("player_innner", "inner");
+        }
+        root.localStorage.removeItem("player_nw_path");
+        root.localStorage.removeItem("defaultPlayer");
+      }
+    } catch {
+      // In-memory defaults still enforce native playback.
+    }
     return Object.assign({}, existing);
   }
 
