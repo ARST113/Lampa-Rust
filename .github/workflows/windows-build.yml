@@ -32,14 +32,14 @@ jobs:
           $name = 'mpv-dev-x86_64-20261014-git-7c4f662c08.7z'
           $cache = Join-Path $PWD '.cache/mpv'
           New-Item -ItemType Directory -Force $cache | Out-Null
-          gh run download 38602995704 --repo zhongfly/mpv-winbuild --name $name --dir $cache
-          if ($LASTEXITCODE -ne 0) {
-            $zip = Join-Path $cache 'artifact.zip'
-            Invoke-WebRequest -Uri 'https://nightly.link/zhongfly/mpv-winbuild/actions/artifacts/11914584323.zip' -OutFile $zip
-            Expand-Archive -LiteralPath $zip -DestinationPath $cache -Force
-          }
-          $archive = Get-ChildItem $cache -Recurse -File -Filter $name | Select-Object -First 1
-          if (!$archive) { throw 'Locked libmpv archive missing' }
+          # This upstream artifact is uploaded as a raw 7z, not a ZIP wrapper.
+          # Download the REST response directly instead of letting gh unzip it.
+          $archivePath = Join-Path $cache $name
+          $artifactUrl = 'https://api.github.com/repos/zhongfly/mpv-winbuild/actions/artifacts/11914584323/zip'
+          curl.exe --fail --location --retry 3 --connect-timeout 30 --max-time 300 --header "Authorization: Bearer $env:GH_TOKEN" --header 'Accept: application/vnd.github+json' --header 'X-GitHub-Api-Version: 2022-11-28' --output $archivePath $artifactUrl
+          if ($LASTEXITCODE -ne 0) { throw 'Locked libmpv download failed' }
+          $archive = Get-Item -LiteralPath $archivePath
+          if ($archive.Length -ne 32789318) { throw "Unexpected libmpv archive size: $($archive.Length)" }
           if ((Get-FileHash $archive.FullName -Algorithm SHA256).Hash -ne 'c88b6c9cc368495dc4f8d66fec3b10f720d8a2bd6d7aa5d857bdda218393d174') { throw 'libmpv archive checksum mismatch' }
           & 7z x $archive.FullName "-o$cache/extracted" -y
           if ($LASTEXITCODE -ne 0) { throw 'libmpv archive extraction failed' }
