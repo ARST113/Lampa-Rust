@@ -24,6 +24,11 @@
 
 ## Авторство и лицензии
 
-Rust-версия распространяется под [GPL-3.0-or-later](LICENSE). Исходная основа проекта — [Kolovatoff/lampa-desktop](https://github.com/Kolovatoff/lampa-desktop). Для файлов из прежней версии сохранён [текст GPL версии 2](LICENSES/GPL-2.0.txt). Привязка к API libmpv адаптирована из [Lampyris](https://github.com/polons123/lampyris) под GPL-3.0-or-later. Условия сторонних компонентов указаны в их уведомлениях.
+Lampa Rust разработал ARST113. Проект распространяется под [GPL-3.0-or-later](LICENSE).
+
+- В Rust-клиенте использованы переработанные части плеера из [Kolovatoff/lampa-desktop](https://github.com/Kolovatoff/lampa-desktop).
+- Привязка к API libmpv адаптирована из [Lampyris](https://github.com/polons123/lampyris).
+
+Для файлов из прежней версии сохранён [текст GPL версии 2](LICENSES/GPL-2.0.txt). Условия сторонних компонентов указаны в их уведомлениях.
 
 В репозитории также есть исходники для Android. Для сборки Android требуются отдельные бинарные зависимости, описанные в [уведомлении об Android-плеере](src-tauri/android-player/NOTICE.txt).
