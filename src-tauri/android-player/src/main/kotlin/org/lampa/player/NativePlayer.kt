@@ -673,6 +673,7 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
                         "positionMs" to positionMs(),
                         "durationMs" to durationMs().takeIf { it >= 0 },
                         "playing" to shouldPlay,
+                        "paused" to !shouldPlay,
                     )
                     updateSnapshot()
                     flushPendingPlaybackEvents()
@@ -783,7 +784,7 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
         val host = launcherActivity.get()
         val context = host ?: application
             ?: throw PlayerException("Android application context is unavailable")
-        val intent = Intent(context, PlayerActivity::class.java).apply {
+        val intent = Intent(context, LampaPlayerActivity::class.java).apply {
             setData(current.uri)
             current.mimeType?.let(::setType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -800,6 +801,7 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
             putExtra(ReferencePlayerActivity.EXTRA_LAMPA_SUBTITLES_ENABLED, current.subtitlesEnabled)
             current.rangeHeader?.let { putExtra(ReferencePlayerActivity.EXTRA_LAMPA_RANGE, it) }
             putExtra("title", current.title)
+            current.thumbnail?.let { putExtra("thumbnail", it.toString()) }
 
             val headers = ArrayList<String>(2 + current.headers.size * 2)
             headers.add("User-Agent")
@@ -851,12 +853,17 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
             }
             // The reference Activity is singleTask. CLEAR_TOP replaces a
             // finishing session instead of creating a concurrent player.
-            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         }
         if (host == null) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         playerActivityPending = true
         try {
-            if (host != null) host.startActivity(intent) else context.startActivity(intent)
+            if (host != null) {
+                host.startActivity(intent)
+                host.overridePendingTransition(0, 0)
+            } else {
+                context.startActivity(intent)
+            }
         } catch (_: ActivityNotFoundException) {
             playerActivityPending = false
             throw PlayerException("PlayerActivity is not declared in AndroidManifest.xml")
@@ -1025,7 +1032,17 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
     private fun setState(value: String) {
         state = value
         updateSnapshot()
-        PlayerEvents.emit(generation, "state", "state" to value, "backend" to backend)
+        val playing = exoPlayer?.isPlaying == true
+        PlayerEvents.emit(
+            generation,
+            "state",
+            "state" to value,
+            "backend" to backend,
+            "playing" to playing,
+            "paused" to !playing,
+            "positionMs" to positionMs(),
+            "durationMs" to durationMs().takeIf { it >= 0 },
+        )
     }
 
     private fun updateSnapshot() {
@@ -1075,6 +1092,7 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
                     now - lastTimeupdateMs >= TIMEUPDATE_INTERVAL_MS
                 ) {
                     lastTimeupdateMs = now
+                    val playing = exoPlayer?.isPlaying == true
                     PlayerEvents.emit(
                         generation,
                         "timeupdate",
@@ -1083,6 +1101,8 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
                         "bufferedPositionMs" to bufferedPositionMs().takeIf { it >= 0 },
                         "state" to state,
                         "backend" to backend,
+                        "playing" to playing,
+                        "paused" to !playing,
                     )
                 }
             }

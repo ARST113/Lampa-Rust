@@ -24,6 +24,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             app::app_get_fullscreen_mode,
             app::app_set_fullscreen_mode,
             app::app_load_url,
+            #[cfg(not(target_os = "android"))]
+            app::app_open_address_editor,
             app::app_check_updates,
             app::app_open_dev_tools,
             app::app_get_app_version,
@@ -49,17 +51,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             system::folder_open_trusted,
             system::fs_exists_sync_trusted,
             system::child_process_spawn_trusted,
-            player_windows::player_get_all_trusted,
-            player_windows::player_get_default_trusted,
-            player_windows::player_set_default_trusted,
-            player_windows::player_find_trusted,
-            player_windows::player_find_all_trusted,
-            player_windows::player_select_manual_trusted,
-            player_windows::player_save_path_trusted,
-            player_windows::player_get_available_trusted,
-            player_windows::player_get_all_with_details_trusted,
-            player_windows::player_set_default_and_save_trusted,
-            player_windows::external_player_launch_trusted,
             #[cfg(target_os = "windows")]
             player_windows::native_player_play_trusted,
             #[cfg(target_os = "windows")]
@@ -114,9 +105,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 .initialization_script(include_str!("../../src/compat/electron-api.js"))
                 .initialization_script(include_str!("../../src/compat/player/contract.js"))
                 .initialization_script(include_str!("../../src/compat/player/native-player.js"))
+                .initialization_script(if cfg!(target_os = "windows") {
+                    "window.__LAMPA_WINDOWS_TUBE__ = true;"
+                } else {
+                    ""
+                })
                 .initialization_script(include_str!("../../src/compat/player/lampa-init.js"))
                 .initialization_script(include_str!("../../src/compat/plugins/managed-plugins.js"))
                 .on_navigation(move |url| allow_navigation(url, &navigation_state));
+
+            #[cfg(target_os = "windows")]
+            {
+                builder = builder
+                    .background_color(tauri::window::Color(0, 0, 0, 0))
+                    .initialization_script(include_str!("../../src/compat/player/windows-tube.js"));
+            }
 
             #[cfg(target_os = "android")]
             {
@@ -129,6 +132,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             {
+                builder = builder
+                    .initialization_script(include_str!("../../src/compat/desktop-settings.js"));
                 builder = builder.on_new_window(move |url, _| {
                     open_external(&url);
                     tauri::webview::NewWindowResponse::Deny
@@ -144,6 +149,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let target = parse_url(&lampa_url)?;
             let startup_window = window.clone();
             tauri::async_runtime::spawn(async move {
+                let _guard = state.navigation_lock().lock().await;
+                if startup_window.url().is_ok_and(|url| {
+                    is_local_app_url(&url)
+                        && url
+                            .query_pairs()
+                            .any(|(key, value)| key == "mode" && value == "settings")
+                }) {
+                    return;
+                }
                 if let Err(error) = load_remote(&startup_window, target.clone()).await {
                     show_recovery(&startup_window, &target, &error.to_string());
                 }
@@ -224,7 +238,7 @@ pub(crate) async fn load_remote(
         .map_err(|e| AppError::new(e.to_string()))
 }
 
-fn show_recovery(window: &tauri::WebviewWindow, target: &Url, error: &str) {
+pub(crate) fn show_recovery(window: &tauri::WebviewWindow, target: &Url, error: &str) {
     #[cfg(any(target_os = "windows", target_os = "android"))]
     let base = "https://tauri.localhost/recovery.html";
     #[cfg(not(any(target_os = "windows", target_os = "android")))]
@@ -237,6 +251,24 @@ fn show_recovery(window: &tauri::WebviewWindow, target: &Url, error: &str) {
             tracing::warn!(%error, "Не удалось открыть страницу восстановления");
         }
     }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn open_address_editor(
+    window: &tauri::WebviewWindow,
+    state: &AppState,
+) -> Result<(), AppError> {
+    #[cfg(target_os = "windows")]
+    let base = "https://tauri.localhost/recovery.html";
+    #[cfg(not(target_os = "windows"))]
+    let base = "tauri://localhost/recovery.html";
+    let mut url = parse_url(base)?;
+    url.query_pairs_mut()
+        .append_pair("url", &state.lampa_url())
+        .append_pair("mode", "settings");
+    window
+        .navigate(url)
+        .map_err(|error| AppError::new(error.to_string()))
 }
 
 #[cfg(test)]
@@ -264,22 +296,14 @@ fn allow_navigation(url: &Url, state: &AppState) -> bool {
         }
     }
 
-    if !matches!(
-        url.scheme(),
-        "javascript" | "data" | "file" | "tauri" | "blob" | "about"
-    ) {
+    if matches!(url.scheme(), "http" | "https" | "mailto") {
         open_external(url);
     }
     false
 }
 
 fn open_external(url: &Url) {
-    if url.as_str() == "about:blank"
-        || matches!(
-            url.scheme(),
-            "javascript" | "data" | "file" | "tauri" | "blob" | "about"
-        )
-    {
+    if !matches!(url.scheme(), "http" | "https" | "mailto") {
         return;
     }
 

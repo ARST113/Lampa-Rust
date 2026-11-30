@@ -151,12 +151,32 @@
     });
   }
 
+  function playbackData(data) {
+    var source = C.isObject(data) ? data : {};
+    var normalized = Object.assign({}, source);
+    // Android присылает camelCase; сохраняем исходный payload и добавляем
+    // snakeCase-алиасы для общего контракта.
+    if (
+      source.positionMs !== undefined &&
+      normalized.position_ms === undefined
+    ) {
+      normalized.position_ms = source.positionMs;
+    }
+    if (
+      source.durationMs !== undefined &&
+      normalized.duration_ms === undefined
+    ) {
+      normalized.duration_ms = source.durationMs;
+    }
+    return C.playbackData(normalized);
+  }
+
   function handleTauriEvent(event) {
     if (disposed) return;
     var normalized = C.normalizeNativeEvent(event);
     var type = normalized.type.toLowerCase();
     if (type === "subs") type = "subtitle";
-    if (type === "time_update") type = "timeupdate";
+    if (type === "time_update" || type === "state") type = "timeupdate";
     if (type === "duration") type = "durationchange";
     var released = type === "released";
     if (!released && C.EVENTS.indexOf(type) === -1) return;
@@ -212,13 +232,14 @@
       session.duration = duration;
     }
     if (typeof data.paused === "boolean") session.paused = data.paused;
+    else if (typeof data.playing === "boolean") session.paused = !data.playing;
   }
 
   function updateDuration(session, data) {
     var next = C.finiteNumber(data.duration);
     if (next === null || next < 0 || next === session.duration) return false;
     session.duration = next;
-    emit(session, "durationchange", C.playbackData(data));
+    emit(session, "durationchange", playbackData(data));
     return true;
   }
 
@@ -234,17 +255,46 @@
       session.backend !== "native" ||
       session.readyEmitted ||
       session.state === "ended" ||
-      session.state === "error"
+      session.state === "error" ||
+      (implicit &&
+        typeof data.state === "string" &&
+        data.state &&
+        ["ready", "playing", "paused"].indexOf(data.state) === -1)
     ) {
       return;
     }
     clearReadyTimer(session);
     session.readyEmitted = true;
-    session.state = data.paused === true ? "paused" : "ready";
+    if (typeof data.state === "string" && data.state) {
+      session.state = data.state;
+    } else if (typeof data.paused === "boolean") {
+      session.state = data.paused ? "paused" : "playing";
+    } else if (typeof data.playing === "boolean") {
+      session.state = data.playing ? "playing" : "paused";
+    } else {
+      session.state = "ready";
+    }
     emit(
       session,
       "ready",
-      Object.assign(C.playbackData(data), { implicit: implicit }),
+      Object.assign(playbackData(data), { implicit: implicit }),
+    );
+  }
+
+  function emitEnded(session, data) {
+    if (session.endedEmitted || session.state === "error") return;
+    clearReadyTimer(session);
+    var duration = C.finiteNumber(data.duration);
+    if (duration !== null && duration >= 0) {
+      session.lastPosition = duration;
+    }
+    session.state = "ended";
+    session.paused = true;
+    session.endedEmitted = true;
+    emit(
+      session,
+      "ended",
+      Object.assign({}, data, { currentTime: session.lastPosition }),
     );
   }
 
@@ -308,7 +358,7 @@
       invalidate(session);
       return;
     }
-    var data = C.playbackData(rawData);
+    var data = playbackData(rawData);
     if (type === "error") {
       var reason =
         data.error !== undefined
@@ -316,25 +366,20 @@
           : data.code || data.error_code
             ? data
             : data.message || data;
-      handleNativeFailure(session, reason);
+      if (data.fatal === false) {
+        if (isCurrent(session) && session.state !== "error" && session.state !== "ended") {
+          emit(session, "error", errorDetail(reason, false, { fatal: false }));
+        }
+      } else {
+        handleNativeFailure(session, reason);
+      }
+      return;
+    }
+    if (type === "ended") {
+      emitEnded(session, data);
       return;
     }
     if (session.state === "ended" || session.state === "error") return;
-    if (type === "ended") {
-      clearReadyTimer(session);
-      var duration = C.finiteNumber(data.duration);
-      if (duration !== null && duration >= 0) {
-        session.lastPosition = duration;
-      }
-      session.state = "ended";
-      session.paused = true;
-      emit(
-        session,
-        "ended",
-        Object.assign({}, data, { currentTime: session.lastPosition }),
-      );
-      return;
-    }
     if (type === "ready") {
       updatePosition(session, data);
       markNativeReady(session, data, false);
@@ -344,9 +389,14 @@
       updatePosition(session, data, true);
       updateDuration(session, data);
       markNativeReady(session, data, true);
-      if (typeof data.paused === "boolean") {
+      if (typeof data.state === "string" && data.state) {
+        session.state = data.state;
+      } else if (typeof data.paused === "boolean") {
         session.state = data.paused ? "paused" : "playing";
+      } else if (typeof data.playing === "boolean") {
+        session.state = data.playing ? "playing" : "paused";
       }
+      if (session.state === "ended") emitEnded(session, data);
       emit(session, "timeupdate", data);
       return;
     }
@@ -433,9 +483,9 @@
 
   function nativeStatusData(raw) {
     if (!C.isObject(raw)) return {};
-    if (C.isObject(raw.status)) return C.playbackData(raw.status);
-    if (C.isObject(raw.data)) return C.playbackData(raw.data);
-    return C.playbackData(raw);
+    if (C.isObject(raw.status)) return playbackData(raw.status);
+    if (C.isObject(raw.data)) return playbackData(raw.data);
+    return playbackData(raw);
   }
 
   function applyNativeStatus(session, raw) {
@@ -491,7 +541,7 @@
     if (
       !isCurrent(session) ||
       session.state === "ended" ||
-      session.state === "error"
+      session.finalErrorEmitted
     ) {
       return;
     }
@@ -499,6 +549,9 @@
     session.state = "error";
     session.paused = true;
     emitError(session, reason, false);
+    // A terminal backend failure or ready timeout must release the native
+    // window, outstanding HTTP requests and decoder, even if Lampa never stops.
+    void stopNative(session, true);
   }
 
   function invalidate(session) {
@@ -568,6 +621,7 @@
       state: "starting",
       paused: false,
       readyEmitted: false,
+      endedEmitted: false,
       finalErrorEmitted: false,
       lastPosition: request.startTime,
       duration: null,
@@ -617,6 +671,9 @@
       rect: request.rect,
       window_label: request.window_label,
     };
+    if (request.thumbnail !== undefined) {
+      payload.thumbnail = request.thumbnail;
+    }
     var result;
     try {
       result = await nativeInvoke(

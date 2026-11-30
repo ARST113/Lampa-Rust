@@ -125,6 +125,11 @@ pub async fn child_process_spawn(
         let roots = canonical_roots(window.app_handle());
         let cwd = validate_spawn_options(&options, &roots)?;
         let (executable, tool) = resolve_tool(&command)?;
+        if matches!(tool.kind, crate::system::validation::ToolKind::Media) {
+            return Err(
+                "Внешние видеоплееры отключены. Используйте встроенный плеер Lampa.".to_owned(),
+            );
+        }
         validate_tool_args(&tool, &args, &roots)?;
         Ok::<_, String>((executable, args, options, cwd))
     }

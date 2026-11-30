@@ -1,6 +1,17 @@
 (() => {
   "use strict";
 
+  if (
+    !globalThis.AndroidJS &&
+    /Lampa_Client\//i.test(globalThis.navigator?.userAgent || "") &&
+    typeof globalThis.MutationObserver === "function" &&
+    globalThis.document &&
+    !globalThis.__LAMPA_CARDS_READY_WATCHER__
+  ) {
+    globalThis.__LAMPA_CARDS_READY_WATCHER__ = true;
+    watchCardsReady();
+  }
+
   if (globalThis.electronAPI) return;
 
   function core() {
@@ -17,6 +28,48 @@
     } catch (error) {
       return Promise.reject(error);
     }
+  }
+
+  function watchCardsReady() {
+    const marker = "__LAMPA_CARDS_READY__";
+    let originalTitle;
+    let observer;
+
+    const hasVisibleLoadedCard = () => {
+      const cards = document.querySelectorAll(".card--loaded, .card.loaded");
+      return Array.from(cards).some((card) => {
+        if (!card.getClientRects().length) return false;
+        const layer = card.closest(".layer");
+        return (
+          !layer ||
+          layer.classList.contains("layer--visible") ||
+          layer.classList.contains("layer--open")
+        );
+      });
+    };
+
+    const check = () => {
+      if (!hasVisibleLoadedCard()) return;
+      observer?.disconnect();
+      document.removeEventListener("DOMContentLoaded", check);
+      globalThis.__LAMPA_CARDS_READY__ = true;
+      // A one-shot title signal avoids a JS bridge or repeated native evaluation.
+      originalTitle = document.title;
+      document.title = marker;
+      setTimeout(() => {
+        if (document.title === marker) document.title = originalTitle;
+      }, 500);
+    };
+
+    observer = new MutationObserver(check);
+    observer.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "style"],
+    });
+    document.addEventListener("DOMContentLoaded", check);
+    check();
   }
 
   if (
@@ -242,6 +295,15 @@
   }
 
   const api = {
+    get nativePlayer() {
+      const player = globalThis.LampaNativePlayer;
+      if (!player || typeof player.play !== "function") {
+        throw new Error(
+          "LampaNativePlayer недоступен или не поддерживает native playback",
+        );
+      }
+      return player;
+    },
     closeApp: () => invoke("app_close_app"),
     toggleFullscreen: () => invoke("app_toggle_fullscreen"),
     getFullscreenMode: () => invoke("app_get_fullscreen_mode"),
@@ -295,26 +357,22 @@
       onStream: (callback) => subscribe("desktop-subtitles-stream", callback),
       onData: (callback) => subscribe("desktop-subtitles-data", callback),
     },
-    player: {
-      getAll: () => invoke("player_get_all"),
-      getDefault: () => invoke("player_get_default"),
-      setDefault: (playerId) => invoke("player_set_default", { playerId }),
-      find: (playerId) => invoke("player_find", { playerId }),
-      findAll: () => invoke("player_find_all"),
-      selectManual: () => invoke("player_select_manual"),
-      savePath: (path) => invoke("player_save_path", { playerPath: path }),
-      getAvailable: () => invoke("player_get_available"),
-      getAllWithDetails: () => invoke("player_get_all_with_details"),
-      setDefaultAndSave: (playerId) =>
-        invoke("player_set_default_and_save", { playerId }),
-    },
   };
 
   function deepFreeze(value) {
     if (!value || typeof value !== "object" || Object.isFrozen(value))
       return value;
     Object.freeze(value);
-    for (const item of Object.values(value)) deepFreeze(item);
+    // Accessor-свойства не вычисляем: nativePlayer может появиться позже.
+    Object.getOwnPropertyNames(value).forEach(function (key) {
+      var descriptor = Object.getOwnPropertyDescriptor(value, key);
+      if (
+        descriptor &&
+        Object.prototype.hasOwnProperty.call(descriptor, "value")
+      ) {
+        deepFreeze(descriptor.value);
+      }
+    });
     return value;
   }
 

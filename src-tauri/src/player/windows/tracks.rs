@@ -262,18 +262,22 @@ pub fn validate_embedded_selection<'a>(
             expected_kind.as_str()
         ));
     };
-    let selected = tracks
+    // libmpv assigns IDs independently within video/audio/subtitle kinds.
+    // Video 1, audio 1 and subtitle 1 may therefore coexist.
+    if let Some(selected) = tracks
         .iter()
-        .find(|track| track.index == *index)
-        .ok_or_else(|| format!("stream {index} is not available"))?;
-    if selected.kind != expected_kind {
+        .find(|track| track.index == *index && track.kind == expected_kind)
+    {
+        return Ok(selected);
+    }
+    if let Some(other) = tracks.iter().find(|track| track.index == *index) {
         return Err(format!(
             "stream {index} is {}, not {}",
-            selected.kind.as_str(),
+            other.kind.as_str(),
             expected_kind.as_str()
         ));
     }
-    Ok(selected)
+    Err(format!("stream {index} is not available"))
 }
 
 pub fn disable_kind(
@@ -397,6 +401,21 @@ mod tests {
         assert!(from_mpv(&json!({"id": 2, "type": "audio", "external": true})).is_some());
         assert!(from_mpv(&json!({"id": 2, "type": "attachment"})).is_none());
         assert!(from_mpv(&json!({"src-id": 2, "type": "audio"})).is_none());
+    }
+
+    #[test]
+    fn mpv_track_ids_are_scoped_to_their_kind() {
+        let tracks = [
+            track(1, TrackKind::Video),
+            track(1, TrackKind::Audio),
+            track(1, TrackKind::Subtitle),
+        ];
+        for kind in [TrackKind::Video, TrackKind::Audio, TrackKind::Subtitle] {
+            let selected =
+                validate_embedded_selection(&tracks, &TrackRequest::Embedded(1), kind).unwrap();
+            assert_eq!(selected.kind, kind);
+            assert_eq!(selected.index, 1);
+        }
     }
 
     #[test]

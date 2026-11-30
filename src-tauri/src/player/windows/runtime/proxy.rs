@@ -2,14 +2,15 @@
 //!
 //! libmpv URL sources receive the original URL through this proxy so arbitrary
 //! request headers can be attached. It authenticates local callers with a random
-//! path token and permits redirects only within the original origin.
+//! path token. Redirects are resolved internally; credentials are scoped to
+//! the current origin and never exposed to the local player.
 
 use super::super::protocol::{self, HttpHeaders};
 #[cfg(test)]
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_RANGE,
-    CONTENT_TYPE, DATE, ETAG, EXPIRES, LAST_MODIFIED, RANGE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL,
+    CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG, EXPIRES, LAST_MODIFIED, LOCATION, RANGE, USER_AGENT,
 };
 use reqwest::{redirect::Policy, Client, Method, StatusCode};
 use std::net::TcpListener as StdTcpListener;
@@ -31,10 +32,11 @@ const MAX_CONNECTIONS: usize = 8;
 const MAX_REQUEST_HEADERS: usize = 64;
 const MAX_REQUEST_HEADER_BYTES: usize = 32 * 1024;
 const MAX_REDIRECTS: usize = 10;
-const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(20);
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+// TorrServer can need substantially more time to acquire initial pieces.
+const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -59,20 +61,8 @@ impl HeaderProxy {
             return Err("ERR_PLAY_HEADERS: the header proxy requires at least one header".into());
         }
         let headers = header_map(headers)?;
-        let origin = upstream.origin();
         let client = Client::builder()
-            .redirect(Policy::custom(move |attempt| {
-                if attempt.previous().len() < MAX_REDIRECTS
-                    && matches!(attempt.url().scheme(), "http" | "https")
-                    && attempt.url().username().is_empty()
-                    && attempt.url().password().is_none()
-                    && attempt.url().origin() == origin
-                {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+            .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(Duration::from_secs(8))
             .tcp_keepalive(Duration::from_secs(15))
@@ -188,6 +178,116 @@ struct ProxyState {
     connections: Arc<Semaphore>,
 }
 
+// reqwest's request builder decodes URL userinfo, removes it from the URL,
+// and creates Basic authorization. Resolve each hop ourselves so no custom
+// header (including arbitrary API keys) crosses an origin boundary.
+async fn upstream_response(
+    state: &ProxyState,
+    local: &LocalRequest,
+) -> Result<reqwest::Response, RequestError> {
+    let mut url = state.upstream.clone();
+    let mut headers = state.headers.clone();
+    for hop in 0..=MAX_REDIRECTS {
+        let explicit_auth = !url.username().is_empty() || url.password().is_some();
+        if explicit_auth {
+            headers.remove(AUTHORIZATION);
+        }
+        let mut request = state
+            .client
+            .request(
+                if local.head {
+                    Method::HEAD
+                } else {
+                    Method::GET
+                },
+                url.clone(),
+            )
+            .build()
+            .map_err(|_| RequestError::new(502, "Bad Gateway"))?;
+        if explicit_auth {
+            if !request.url().username().is_empty() || request.url().password().is_some() {
+                return Err(RequestError::new(502, "Bad Gateway"));
+            }
+            let auth = request
+                .headers()
+                .get(AUTHORIZATION)
+                .cloned()
+                .ok_or_else(|| RequestError::new(502, "Bad Gateway"))?;
+            headers.insert(AUTHORIZATION, auth);
+        }
+        request.headers_mut().extend(headers.clone());
+        request
+            .headers_mut()
+            .insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+        if !request.headers().contains_key(USER_AGENT) {
+            request.headers_mut().insert(
+                USER_AGENT,
+                HeaderValue::from_static("LampaDesktopNativePlayer/1.0"),
+            );
+        }
+        for (name, value) in [
+            (RANGE, &local.range),
+            (reqwest::header::IF_RANGE, &local.if_range),
+        ] {
+            if let Some(value) = value {
+                request.headers_mut().insert(
+                    name,
+                    HeaderValue::from_str(value)
+                        .map_err(|_| RequestError::new(400, "Bad Request"))?,
+                );
+            }
+        }
+        let response = state.client.execute(request).await.map_err(|error| {
+            tracing::warn!(
+                connect = error.is_connect(),
+                timeout = error.is_timeout(),
+                "native media upstream request failed"
+            );
+            RequestError::new(502, "Bad Gateway")
+        })?;
+        let status = response.status();
+        if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(response);
+        }
+        let next = response
+            .headers()
+            .get(LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| response.url().join(v).ok())
+            .ok_or_else(|| RequestError::new(502, "Bad Gateway"))?;
+        if hop == MAX_REDIRECTS
+            || !matches!(next.scheme(), "http" | "https")
+            || next.host_str().is_none()
+            || (url.scheme() == "https" && next.scheme() != "https")
+        {
+            return Err(RequestError::new(502, "Bad Gateway"));
+        }
+        let changed = next.origin() != url.origin();
+        if changed {
+            let ua = headers.get(USER_AGENT).cloned();
+            headers.clear();
+            if let Some(ua) = ua {
+                headers.insert(USER_AGENT, ua);
+            }
+        }
+        // Never send redirect-provided credentials over cleartext except to
+        // loopback (local TorrServer and regression fixtures).
+        if (!next.username().is_empty() || next.password().is_some())
+            && next.scheme() != "https"
+            && !matches!(next.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+        {
+            return Err(RequestError::new(502, "Bad Gateway"));
+        }
+        tracing::debug!(
+            status = status.as_u16(),
+            cross_origin = changed,
+            "native media redirect"
+        );
+        url = next;
+    }
+    Err(RequestError::new(502, "Bad Gateway"))
+}
+
 async fn serve(listener: TcpListener, state: Arc<ProxyState>, stopped: &mut watch::Receiver<bool>) {
     loop {
         tokio::select! {
@@ -256,30 +356,10 @@ async fn handle_connection(
         }
     };
     let head_only = request.head;
-    let mut builder = state.client.request(
-        if head_only { Method::HEAD } else { Method::GET },
-        state.upstream.clone(),
-    );
-    for (name, value) in &state.headers {
-        builder = builder.header(name, value);
-    }
-    builder = builder.header(ACCEPT_ENCODING, "identity");
-    if !state.headers.contains_key(USER_AGENT) {
-        builder = builder.header(USER_AGENT, "LampaDesktopNativePlayer/1.0");
-    }
-    if let Some(range) = request.range {
-        builder = builder.header(RANGE, range);
-    }
-    if let Some(if_range) = request.if_range {
-        builder = builder.header(reqwest::header::IF_RANGE, if_range);
-    }
-    let request = builder
-        .build()
-        .map_err(|_| RequestError::new(400, "Bad Request"))?;
-    let response = match timeout(UPSTREAM_HEADER_TIMEOUT, state.client.execute(request)).await {
+    let response = match timeout(UPSTREAM_HEADER_TIMEOUT, upstream_response(&state, &request)).await
+    {
         Ok(Ok(response)) => response,
-        Ok(Err(_)) => {
-            let error = RequestError::new(502, "Bad Gateway");
+        Ok(Err(error)) => {
             let _ = write_error(&mut socket, error.status, error.message, head_only).await;
             return Err(error);
         }
@@ -290,21 +370,14 @@ async fn handle_connection(
         }
     };
     let status = response.status();
+    tracing::debug!(status = status.as_u16(), "native media upstream response");
     let bodyless = head_only
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
         || status.is_informational();
-    let length = response
-        .content_length()
-        .filter(|length| *length <= MAX_RESPONSE_BYTES);
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_RESPONSE_BYTES)
-    {
-        let error = RequestError::new(502, "Bad Gateway");
-        let _ = write_error(&mut socket, error.status, error.message, head_only).await;
-        return Err(error);
-    }
+    // The response is streamed in bounded chunks with socket backpressure;
+    // do not reject large remuxes on the basis of their file size.
+    let length = response.content_length();
     let chunked = !bodyless && length.is_none();
     let head = response_head(status, &response.headers(), length, chunked);
     if let Err(error) = write_all(&mut socket, head.as_bytes()).await {
@@ -315,17 +388,12 @@ async fn handle_connection(
     }
 
     let mut response = response;
-    let mut sent = 0u64;
     loop {
         let chunk = match timeout(STREAM_IDLE_TIMEOUT, response.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
             Ok(Err(_)) | Err(_) => return Err(RequestError::new(502, "Bad Gateway")),
             Ok(Ok(None)) => break,
         };
-        sent = sent.saturating_add(chunk.len() as u64);
-        if sent > MAX_RESPONSE_BYTES {
-            return Err(RequestError::new(502, "Bad Gateway"));
-        }
         if chunked {
             let prefix = format!("{:X}\r\n", chunk.len());
             write_all(&mut socket, prefix.as_bytes()).await?;
@@ -515,7 +583,7 @@ async fn write_error(
 }
 
 async fn write_all(socket: &mut TcpStream, bytes: &[u8]) -> Result<(), RequestError> {
-    timeout(STREAM_IDLE_TIMEOUT, socket.write_all(bytes))
+    timeout(CLIENT_WRITE_TIMEOUT, socket.write_all(bytes))
         .await
         .map_err(|_| RequestError::new(408, "Request Timeout"))?
         .map_err(|_| RequestError::new(400, "Bad Request"))
@@ -576,10 +644,11 @@ mod tests {
 
     fn start_server(
         status: &'static str,
-        extra_headers: &'static str,
+        extra_headers: impl Into<String>,
         body: &'static [u8],
         expected_requests: usize,
     ) -> (String, JoinHandle<()>, mpsc::Receiver<String>) {
+        let extra_headers = extra_headers.into();
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -763,7 +832,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cross_origin_redirects_are_not_followed_or_exposed() {
+    async fn accepts_large_stream_without_buffering_the_whole_file() {
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let length = 64_u64 * 1024 * 1024 * 1024;
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&buffer[..count]);
+            }
+            assert!(has_header_line(
+                &String::from_utf8_lossy(&request),
+                "Range",
+                "bytes=0-"
+            ));
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Length: {length}\r\nContent-Range: bytes 0-{}/{length}\r\nConnection: close\r\n\r\ntest", length - 1).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let proxy = HeaderProxy::start(
+            Url::parse(&format!("http://{upstream}/stream/movie.mkv?play")).unwrap(),
+            &HttpHeaders(vec![HttpHeader {
+                name: "Referer".into(),
+                value: "https://example.test/".into(),
+            }]),
+        )
+        .unwrap();
+        let mut response = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(proxy.url())
+            .header(RANGE, "bytes=0-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.content_length(), Some(length));
+        assert_eq!(response.chunk().await.unwrap().unwrap().as_ref(), b"test");
+        drop(response);
+        let _ = release_tx.send(());
+        drop(proxy);
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unreachable_redirect_fails_without_exposing_location() {
         let (first, first_server, first_requests) = start_server(
             "302 Found",
             "Location: http://127.0.0.1:1/stolen\r\n",
@@ -780,11 +901,77 @@ mod tests {
         .unwrap();
         let client = Client::builder().no_proxy().build().unwrap();
         let response = client.get(proxy.url()).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(response.headers().get(reqwest::header::LOCATION).is_none());
-        assert_eq!(response.bytes().await.unwrap().as_ref(), b"");
+        assert!(!response.text().await.unwrap().contains("stolen"));
         first_requests.recv_timeout(Duration::from_secs(5)).unwrap();
         first_server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pidtor_redirect_uses_destination_basic_auth_and_preserves_range_without_leaking_headers(
+    ) {
+        let (third, third_server, third_requests) = start_server(
+            "206 Partial Content",
+            "Content-Range: bytes 2-5/10\r\n",
+            b"2345",
+            1,
+        );
+        let (second, second_server, second_requests) =
+            start_server("302 Found", format!("Location: {third}/media\r\n"), b"", 1);
+        let authenticated = second.replacen("http://", "http://test:p%40ss@", 1);
+        let (first, first_server, first_requests) = start_server(
+            "302 Found",
+            format!("Location: {authenticated}/stream?play\r\n"),
+            b"",
+            1,
+        );
+        let headers = HttpHeaders(vec![
+            HttpHeader {
+                name: "Authorization".into(),
+                value: "Bearer original".into(),
+            },
+            HttpHeader {
+                name: "Cookie".into(),
+                value: "session=private".into(),
+            },
+            HttpHeader {
+                name: "X-Api-Key".into(),
+                value: "private".into(),
+            },
+        ]);
+        let proxy = HeaderProxy::start(
+            Url::parse(&format!("{first}/lite/pidtor/stream")).unwrap(),
+            &headers,
+        )
+        .unwrap();
+        let response = Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(proxy.url())
+            .header(RANGE, "bytes=2-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), b"2345");
+        let a = first_requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        let b = second_requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let c = third_requests.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(has_header_line(&a, "Authorization", "Bearer original"));
+        assert!(has_header_line(&b, "Authorization", "Basic dGVzdDpwQHNz"));
+        assert!(!b.to_ascii_lowercase().contains("cookie:"));
+        assert!(!b.to_ascii_lowercase().contains("x-api-key:"));
+        assert!(!c.to_ascii_lowercase().contains("authorization:"));
+        for req in [&a, &b, &c] {
+            assert!(has_header_line(req, "Range", "bytes=2-5"));
+        }
+        first_server.join().unwrap();
+        second_server.join().unwrap();
+        third_server.join().unwrap();
     }
 
     #[test]

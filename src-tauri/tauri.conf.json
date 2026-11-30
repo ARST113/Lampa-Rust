@@ -32,8 +32,6 @@
   },
   "bundle": {
     "active": true,
-    "license": "GPL-3.0-or-later",
-    "licenseFile": "../LICENSE",
     "useLocalToolsDir": true,
     "targets": "all",
     "icon": [

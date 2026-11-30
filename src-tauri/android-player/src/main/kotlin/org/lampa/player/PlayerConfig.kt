@@ -3,10 +3,30 @@ package org.lampa.player
 import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
 import java.util.Locale
 import kotlin.math.roundToLong
 
 internal class PlayerException(message: String) : Exception(message)
+
+internal fun validatedThumbnailUrl(value: String): String {
+    if (value.toByteArray(Charsets.UTF_8).size > 16_384 || value.any(Char::isISOControl)) {
+        throw PlayerException("Thumbnail is too long or contains control characters")
+    }
+    val source = value.trim()
+    if (source.isEmpty()) throw PlayerException("Thumbnail must be a non-empty URL")
+    val uri = try {
+        URI(source)
+    } catch (_: Exception) {
+        throw PlayerException("Thumbnail must be an absolute URL")
+    }
+    if (!uri.isAbsolute || uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") ||
+        uri.host.isNullOrBlank() || uri.rawUserInfo != null
+    ) {
+        throw PlayerException("Thumbnail must use http or https, include a host, and omit userinfo")
+    }
+    return source
+}
 
 internal data class ExternalSubtitle(
     val uri: Uri,
@@ -29,6 +49,7 @@ internal data class PlayerConfig(
     val speedConfigured: Boolean,
     val repeat: Boolean,
     val title: String,
+    val thumbnail: Uri?,
     val mimeType: String?,
     val userAgent: String,
     val headers: Map<String, String>,
@@ -151,6 +172,9 @@ internal data class PlayerConfig(
                 speedConfigured = speedConfigured,
                 repeat = value.optBoolean("repeat", false),
                 title = value.optNonEmptyString("title")?.take(512) ?: "",
+                thumbnail = value.optNonEmptyString("thumbnail")?.let {
+                    Uri.parse(validatedThumbnailUrl(it))
+                },
                 mimeType = value.optNonEmptyString("mimeType")?.take(128),
                 userAgent = userAgent,
                 headers = headers,

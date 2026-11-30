@@ -3,15 +3,12 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::SystemServices::SS_BLACKRECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetClientRect, GetSystemMetrics, IsWindow, SetWindowPos,
-    ShowWindow, HWND_TOP, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, WINDOW_STYLE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    ShowWindow, HWND_BOTTOM, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    WINDOW_STYLE, WS_CHILD, WS_CLIPCHILDREN, WS_EX_NOACTIVATE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,14 +49,17 @@ impl VideoWindow {
             .unwrap_or_else(|| default_rect(Some(owner)));
         let class = wide("STATIC");
         let title = wide("Lampa native video");
+        let client = screen_to_client(owner, rect)?;
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_NOACTIVATE,
                 PCWSTR(class.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WINDOW_STYLE(WS_POPUP.0 | SS_BLACKRECT.0),
-                rect.x,
-                rect.y,
+                // WebView2 is a transparent sibling above this surface. With
+                // WS_CLIPSIBLINGS Windows clips every video pixel behind it.
+                WINDOW_STYLE(WS_CHILD.0 | WS_CLIPCHILDREN.0 | SS_BLACKRECT.0),
+                client.x,
+                client.y,
                 rect.width,
                 rect.height,
                 Some(owner),
@@ -83,7 +83,7 @@ impl VideoWindow {
         if fullscreen {
             window.set_fullscreen(true)?;
         } else {
-            window.move_to(rect, HWND_TOP)?;
+            window.move_to(rect)?;
         }
         std::mem::forget(guard);
         Ok(window)
@@ -94,19 +94,15 @@ impl VideoWindow {
     }
 
     pub fn show(&mut self) -> Result<(), String> {
-        let insert_after = if self.fullscreen {
-            HWND_TOPMOST
-        } else {
-            HWND_TOP
-        };
+        let client = screen_to_client(self.owner, self.rect)?;
         unsafe {
             SetWindowPos(
                 self.hwnd,
-                Some(insert_after),
-                self.rect.x,
-                self.rect.y,
-                self.rect.width,
-                self.rect.height,
+                Some(HWND_BOTTOM),
+                client.x,
+                client.y,
+                client.width,
+                client.height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
             .map_err(|error| format!("cannot show native video window: {error}"))?;
@@ -118,7 +114,7 @@ impl VideoWindow {
     pub fn hide(&mut self) {
         if self.visible && !self.hwnd.is_invalid() {
             unsafe {
-                ShowWindow(self.hwnd, SW_HIDE);
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
         self.visible = false;
@@ -131,7 +127,7 @@ impl VideoWindow {
         }
         self.follow_owner_size = false;
         self.saved_rect = screen_rect;
-        self.move_to(screen_rect, HWND_TOP)?;
+        self.move_to(screen_rect)?;
         Ok(screen_rect)
     }
 
@@ -141,11 +137,13 @@ impl VideoWindow {
         }
         if enabled {
             self.saved_rect = self.rect;
-            let fullscreen_rect = monitor_rect(self.owner).unwrap_or(self.rect);
-            self.move_to(fullscreen_rect, HWND_TOPMOST)?;
+            // Fullscreen is controlled by the parent Lampa window. The video
+            // surface fills its client area and can never cover another app.
+            let fullscreen_rect = default_rect(Some(self.owner));
+            self.move_to(fullscreen_rect)?;
             self.fullscreen = true;
         } else {
-            self.move_to(self.saved_rect, HWND_TOP)?;
+            self.move_to(self.saved_rect)?;
             self.fullscreen = false;
         }
         Ok(())
@@ -218,33 +216,29 @@ impl VideoWindow {
         }
         self.saved_rect = restored;
         let next = if self.fullscreen {
-            monitor_rect(owner).unwrap_or(self.rect)
+            default_rect(Some(owner))
+        } else if self.follow_owner_size {
+            default_rect(Some(owner))
         } else {
             restored
         };
         if previous != Some(current) || next != self.rect {
-            self.move_to(
-                next,
-                if self.fullscreen {
-                    HWND_TOPMOST
-                } else {
-                    HWND_TOP
-                },
-            )?;
+            self.move_to(next)?;
         }
         self.last_owner = Some(current);
         Ok(true)
     }
 
-    fn move_to(&mut self, rect: Rect, insert_after: HWND) -> Result<(), String> {
+    fn move_to(&mut self, rect: Rect) -> Result<(), String> {
+        let client = screen_to_client(self.owner, rect)?;
         unsafe {
             SetWindowPos(
                 self.hwnd,
-                Some(insert_after),
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
+                Some(HWND_BOTTOM),
+                client.x,
+                client.y,
+                client.width,
+                client.height,
                 SWP_NOACTIVATE,
             )
             .map_err(|error| format!("cannot position native video window: {error}"))?;
@@ -287,6 +281,21 @@ fn self_to_screen(owner: Option<HWND>, rect: Rect) -> Result<Rect, String> {
     unsafe { ClientToScreen(owner, &mut point) }
         .ok()
         .map_err(|error| format!("cannot translate video rectangle: {error}"))?;
+    Ok(Rect {
+        x: point.x,
+        y: point.y,
+        ..rect
+    })
+}
+
+fn screen_to_client(owner: HWND, rect: Rect) -> Result<Rect, String> {
+    let mut point = POINT {
+        x: rect.x,
+        y: rect.y,
+    };
+    unsafe { ScreenToClient(owner, &mut point) }
+        .ok()
+        .map_err(|error| format!("cannot translate native video rectangle: {error}"))?;
     Ok(Rect {
         x: point.x,
         y: point.y,
@@ -337,8 +346,8 @@ fn default_rect(owner: Option<HWND>) -> Rect {
     let (client_width, client_height) = client_size.unwrap_or_else(|| unsafe {
         (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
     });
-    let width = (i64::from(client_width.max(320)) * 4 / 5).clamp(1, 16_384) as i32;
-    let height = (i64::from(client_height.max(240)) * 4 / 5).clamp(1, 16_384) as i32;
+    let width = client_width.clamp(1, 16_384);
+    let height = client_height.clamp(1, 16_384);
     let (x, y) = if let Some(origin) = owner_origin(owner) {
         (
             origin.x + client_width.saturating_sub(width) / 2,
@@ -356,26 +365,6 @@ fn default_rect(owner: Option<HWND>) -> Rect {
         width,
         height,
     }
-}
-
-fn monitor_rect(hwnd: HWND) -> Option<Rect> {
-    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-    if monitor.is_invalid() {
-        return None;
-    }
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return None;
-    }
-    Some(Rect {
-        x: info.rcMonitor.left,
-        y: info.rcMonitor.top,
-        width: info.rcMonitor.right - info.rcMonitor.left,
-        height: info.rcMonitor.bottom - info.rcMonitor.top,
-    })
 }
 
 fn wide(text: &str) -> Vec<u16> {

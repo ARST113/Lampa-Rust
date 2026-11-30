@@ -61,6 +61,16 @@
     <style name="Theme.Player" parent="BaseTheme.Player">
     </style>
 
+    <style name="Theme.Player.Lampa" parent="Theme.Player">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+
     <!-- The report screen is the same kind of surface as the settings screen: a DayNight window on the
          accent's own ground, reading the same roles, following the same appearance choice. Until
          2026-09-17 it had a base of its own - always dark, on the brand wash - and restated the role

@@ -141,6 +141,29 @@ fn validate_url(value: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_thumbnail(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > MAX_URL_BYTES || value.chars().any(char::is_control) {
+        return Err(
+            "Player field 'thumbnail' is empty, too long, or contains control characters"
+                .to_string(),
+        );
+    }
+    let url = url::Url::parse(value)
+        .map_err(|_| "Player field 'thumbnail' must be a valid absolute HTTP(S) URL".to_string())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().map_or(true, str::is_empty)
+        || !url.username().is_empty()
+        || url
+            .password()
+            .map_or(false, |password| !password.is_empty())
+    {
+        return Err(
+            "Player field 'thumbnail' must be an absolute HTTP(S) URL without userinfo".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn validate_play_config(config: &Value) -> Result<(), String> {
     validate_json_size(config)?;
     let object = config
@@ -155,6 +178,13 @@ fn validate_play_config(config: &Value) -> Result<(), String> {
             "Player configuration requires a non-empty string 'url' or 'uri'".to_string()
         })?;
     validate_url(source, "Player URL")?;
+
+    if let Some(thumbnail) = object.get("thumbnail").filter(|value| !value.is_null()) {
+        let thumbnail = thumbnail
+            .as_str()
+            .ok_or_else(|| "Player field 'thumbnail' must be a string".to_string())?;
+        validate_thumbnail(thumbnail)?;
+    }
 
     if let Some(headers) = object.get("headers").filter(|value| !value.is_null()) {
         let headers = headers
@@ -1033,6 +1063,101 @@ mod tests {
         );
         assert!(validate_play_config(&json!({"url": "rtsp://example.test/live"})).is_ok());
         assert!(validate_play_config(&json!({"url": "rtsps://example.test/live"})).is_ok());
+    }
+
+    #[test]
+    fn preserves_https_thumbnail_with_signed_query() {
+        let thumbnail = "https://example.test/Artwork%2fPoster.jpg?signature=abc%2B123&expires=1893456000&signature=final#preview";
+        let config = normalize_play_config(json!({
+            "url": "https://example.test/a.mp4",
+            "thumbnail": thumbnail
+        }))
+        .unwrap();
+        assert_eq!(config["thumbnail"], thumbnail);
+
+        let command = normalize_command(json!({
+            "op": "play",
+            "config": {"url": "https://example.test/a.mp4", "thumbnail": thumbnail}
+        }))
+        .unwrap();
+        assert_eq!(command["config"]["thumbnail"], thumbnail);
+    }
+
+    #[test]
+    fn allows_missing_or_null_thumbnail() {
+        let missing = normalize_play_config(json!({"url": "https://example.test/a.mp4"})).unwrap();
+        assert!(missing.get("thumbnail").is_none());
+
+        let null = normalize_play_config(json!({
+            "url": "https://example.test/a.mp4",
+            "thumbnail": null
+        }))
+        .unwrap();
+        assert!(null["thumbnail"].is_null());
+    }
+
+    #[test]
+    fn rejects_http_thumbnail_userinfo() {
+        let thumbnail = "http://user:password@example.test/poster.jpg";
+        assert!(validate_thumbnail(thumbnail).is_err());
+        let error = validate_play_config(
+            &json!({"url": "https://example.test/a.mp4", "thumbnail": thumbnail}),
+        )
+        .unwrap_err();
+        assert!(error.contains("thumbnail"));
+        assert!(!error.contains("example.test"));
+        assert!(!error.contains("password"));
+    }
+
+    #[test]
+    fn rejects_thumbnail_without_host() {
+        let thumbnail = "https://";
+        assert!(validate_thumbnail(thumbnail).is_err());
+        assert!(validate_play_config(
+            &json!({"url": "https://example.test/a.mp4", "thumbnail": thumbnail})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_thumbnail_with_non_http_scheme() {
+        let thumbnail = "file:///storage/poster.jpg";
+        assert!(validate_thumbnail(thumbnail).is_err());
+        assert!(validate_play_config(
+            &json!({"url": "https://example.test/a.mp4", "thumbnail": thumbnail})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_thumbnail_with_control_characters() {
+        let thumbnail = "https://example.test/poster.jpg\n#preview";
+        assert!(validate_thumbnail(thumbnail).is_err());
+        assert!(validate_play_config(
+            &json!({"url": "https://example.test/a.mp4", "thumbnail": thumbnail})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_thumbnail_over_max_utf8_bytes() {
+        let thumbnail = format!("https://example.test/{}", "é".repeat(MAX_URL_BYTES));
+        assert!(thumbnail.len() > MAX_URL_BYTES);
+        assert!(validate_thumbnail(&thumbnail).is_err());
+        assert!(validate_play_config(
+            &json!({"url": "https://example.test/a.mp4", "thumbnail": thumbnail})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rejects_non_string_thumbnail() {
+        let error = validate_play_config(&json!({
+            "url": "https://example.test/a.mp4",
+            "thumbnail": 42
+        }))
+        .unwrap_err();
+        assert_eq!(error, "Player field 'thumbnail' must be a string");
     }
 
     #[test]

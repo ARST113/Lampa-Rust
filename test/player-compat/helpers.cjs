@@ -118,6 +118,7 @@ function createHarness(options = {}) {
     queueMicrotask,
     btoa,
     TextEncoder,
+    URL,
     EventTarget,
     Event,
     CustomEvent,
@@ -126,8 +127,10 @@ function createHarness(options = {}) {
       userAgent: "Tauri Windows",
     },
     location: {
+      href: "https://tauri.localhost/",
       origin: "https://tauri.localhost",
       hostname: "tauri.localhost",
+      host: "tauri.localhost",
       protocol: "https:",
     },
     localStorage: storage,
@@ -212,11 +215,14 @@ function createHarness(options = {}) {
   function buildLampa() {
     const playCalls = [];
     const createCalls = [];
+    const playlistCalls = [];
+    const videoCalls = [];
 
     const player = {
       listener: playerListener,
       createCalls,
       playCalls,
+      playlistCalls,
       play(data) {
         playCalls.push(data);
         let aborted = false;
@@ -243,13 +249,29 @@ function createHarness(options = {}) {
         playerListener.send("destroy", {});
         playerListener.send("close", { data: playData });
       },
+      playlist(list) {
+        playlistCalls.push(list);
+        return this;
+      },
       opened: () => opened,
       playdata: () => playData,
     };
 
+    const playerVideo = {};
+    ["playpause", "play", "pause", "to", "rewind", "speed", "volume"].forEach(
+      (name) => {
+        playerVideo[name] = (...args) => {
+          videoCalls.push({ name, args });
+          return name;
+        };
+      },
+    );
+
     const lampa = {
       Listener: lampaListener,
       Player: player,
+      PlayerVideo: playerVideo,
+      PlayerVideoCalls: videoCalls,
       Storage: {
         get(key, fallback) {
           return storage.getItem(key) ?? fallback;
@@ -318,6 +340,12 @@ function createHarness(options = {}) {
     },
     get originalPlayCalls() {
       return harness.lampa ? harness.lampa.Player.playCalls : [];
+    },
+    get playlistCalls() {
+      return harness.lampa ? harness.lampa.Player.playlistCalls : [];
+    },
+    get videoCalls() {
+      return harness.lampa ? harness.lampa.PlayerVideoCalls : [];
     },
     get opened() {
       return opened;

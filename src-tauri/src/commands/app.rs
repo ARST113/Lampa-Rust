@@ -106,10 +106,14 @@ pub async fn app_load_url(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    let _navigation = state.navigation_lock().lock().await;
     state.require_trusted(&window)?;
     let url = normalize_http_url(&url)?;
     let target = parse_url(&url)?;
     if !crate::state::same_origin(&target, &parse_url(&state.lampa_url())?) {
+        // Desktop changes remain local-only. Android's native address dialog
+        // invokes this command from the already trusted remote Lampa page.
+        #[cfg(not(target_os = "android"))]
         state.require_local_app(&window)?;
         crate::app::allow_remote_ipc(&app, &target).map_err(|e| AppError::new(e.to_string()))?;
     }
@@ -117,8 +121,26 @@ pub async fn app_load_url(
         crate::store::set_app_settings(&app, "lampaUrl", json!(url)).map_err(AppError::new)?;
         state.update_lampa_url_memory(&url)?;
     }
-    crate::app::load_remote(&window, target).await?;
+    let result = crate::app::load_remote(&window, target.clone()).await;
+    #[cfg(target_os = "android")]
+    if let Err(error) = result {
+        crate::app::show_recovery(&window, &target, &error.to_string());
+        return Ok(());
+    }
+    #[cfg(not(target_os = "android"))]
+    result?;
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+pub async fn app_open_address_editor(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    let _navigation = state.navigation_lock().lock().await;
+    state.require_trusted(&window)?;
+    crate::app::open_address_editor(&window, &state)
 }
 
 #[tauri::command]
@@ -217,9 +239,9 @@ pub fn app_get_app_version(
     Ok(app.package_info().version.to_string())
 }
 
-const APP_RELEASES_URL: &str = "https://github.com/ARST113/Lampa-Rust/releases";
+const APP_RELEASES_URL: &str = "https://github.com/ARST113/lampa-desktop/releases";
 const APP_RELEASES_API: &str =
-    "https://api.github.com/repos/ARST113/Lampa-Rust/releases?per_page=100";
+    "https://api.github.com/repos/ARST113/lampa-desktop/releases?per_page=100";
 
 type Ac3Version = (u64, u64, u64, u64);
 

@@ -9,8 +9,8 @@ mod proxy;
 
 use super::mpv::{
     self, Mpv, END_FILE_REASON_EOF, END_FILE_REASON_ERROR, EVENT_END_FILE, EVENT_FILE_LOADED,
-    EVENT_LOG_MESSAGE, EVENT_PROPERTY_CHANGE, EVENT_SHUTDOWN, EVENT_START_FILE,
-    EVENT_VIDEO_RECONFIG, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_NODE, FORMAT_STRING,
+    EVENT_LOG_MESSAGE, EVENT_PLAYBACK_RESTART, EVENT_PROPERTY_CHANGE, EVENT_SHUTDOWN,
+    EVENT_START_FILE, EVENT_VIDEO_RECONFIG, FORMAT_DOUBLE, FORMAT_FLAG, FORMAT_NODE, FORMAT_STRING,
 };
 use super::protocol::{self, HttpHeaders, PlayRequest, Rect, TrackRequest};
 use super::subtitles::{self, LoadedSubtitle};
@@ -779,7 +779,9 @@ impl SessionGuard {
                         .is_some_and(|end| Some(end.playlist_entry_id) == self.expected_playlist_id)
             }
             EVENT_FILE_LOADED => self.started && !self.file_loaded,
-            EVENT_PROPERTY_CHANGE | EVENT_VIDEO_RECONFIG => self.file_loaded,
+            EVENT_PROPERTY_CHANGE | EVENT_VIDEO_RECONFIG | EVENT_PLAYBACK_RESTART => {
+                self.file_loaded
+            }
             EVENT_LOG_MESSAGE | EVENT_SHUTDOWN => true,
             _ => false,
         }
@@ -879,11 +881,8 @@ impl Worker {
         fullscreen: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        let mut video = VideoWindow::new(&app, window_label, rect, fullscreen)?;
+        let video = VideoWindow::new(&app, window_label, rect, fullscreen)?;
         let mpv = create_player_mpv(dll, video.hwnd())?;
-        video
-            .show()
-            .map_err(|error| format!("cannot show native video window: {error}"))?;
         Ok(Self {
             app,
             mpv,
@@ -936,6 +935,15 @@ impl Worker {
             if event.id != 0 {
                 self.on_event(&event);
             }
+            // Report real cache progress even when playback time is stationary.
+            if self.session.started
+                && !matches!(self.state.as_str(), "error" | "stopped" | "ended")
+                && self
+                    .last_timeupdate
+                    .map_or(true, |last| last.elapsed() >= Duration::from_millis(500))
+            {
+                self.emit_timeupdate(true);
+            }
             match rx.recv_timeout(Duration::from_millis(1)) {
                 Ok(WorkerCommand::Play(prepared, response)) => {
                     let _ = response.send(self.play(prepared));
@@ -963,6 +971,9 @@ impl Worker {
                 Ok(WorkerCommand::Stop(response)) => {
                     self.session.stop();
                     self.state = "stopped".into();
+                    if let Some(video) = self.video.as_mut() {
+                        video.hide();
+                    }
                     let _ = self.mpv.set_property("pause", "yes");
                     let _ = response.send(Ok(self.snapshot()));
                     break;
@@ -1023,11 +1034,11 @@ impl Worker {
         self.mpv.set_property("sub-delay", "0")?;
 
         if let Some(video) = self.video.as_mut() {
+            video.hide();
             if let Some(rect) = request.rect {
                 video.set_rect(rect)?;
             }
             video.set_fullscreen(request.fullscreen)?;
-            video.show()?;
         }
 
         let options = if request.start > 0.0 {
@@ -1440,6 +1451,7 @@ impl Worker {
                 self.session.mark_file_loaded();
                 self.on_file_loaded();
             }
+            EVENT_PLAYBACK_RESTART => self.on_playback_restart(),
             EVENT_END_FILE => self.on_end_file(event.end_file),
             EVENT_VIDEO_RECONFIG => {
                 if let Err(error) = self.refresh_tracks() {
@@ -1455,6 +1467,9 @@ impl Worker {
             }
             EVENT_SHUTDOWN => {
                 self.state = "error".into();
+                if let Some(video) = self.video.as_mut() {
+                    video.hide();
+                }
                 self.emit_error(
                     "ERR_MPV_SHUTDOWN",
                     format!("libmpv {} stopped before end-file", event.name),
@@ -1498,21 +1513,40 @@ impl Worker {
         if !errors.is_empty() {
             let _ = self.mpv.set_property("pause", "yes");
             self.state = "error".into();
+            if let Some(video) = self.video.as_mut() {
+                video.hide();
+            }
             self.emit_error("ERR_NATIVE_TRACK_SELECTION", errors.join("; "), true);
             self.emit("tracks", self.track_data());
             self.emit("subtitle", self.subtitle_data());
             return;
         }
-        self.state = if self.paused_now() {
-            "paused"
-        } else {
-            "playing"
-        }
-        .into();
+        // FILE_LOADED is not proof that the video output has a frame yet.
+        self.state = "loading".into();
         self.emit("tracks", self.track_data());
         self.emit("subtitle", self.subtitle_data());
-        self.emit("durationchange", self.playback_data());
+    }
+
+    fn on_playback_restart(&mut self) {
+        if self.state == "error" || self.state == "stopped" || self.state == "ended" {
+            return;
+        }
+        if self.ready_emitted {
+            self.state = self.active_playback_state().into();
+            self.emit_timeupdate(true);
+            return;
+        }
+        if let Some(video) = self.video.as_mut() {
+            if let Err(error) = video.show() {
+                self.state = "error".into();
+                video.hide();
+                self.emit_error("ERR_NATIVE_WINDOW", error, true);
+                return;
+            }
+        }
+        self.state = self.active_playback_state().into();
         self.ready_emitted = true;
+        self.emit("durationchange", self.playback_data());
         self.emit("ready", self.playback_data());
         self.emit_timeupdate(true);
     }
@@ -1532,6 +1566,12 @@ impl Worker {
             "stopped"
         }
         .into();
+        if end_file_is_error(reason, error) || !self.ready_emitted || reason != END_FILE_REASON_EOF
+        {
+            if let Some(video) = self.video.as_mut() {
+                video.hide();
+            }
+        }
         self.emit("durationchange", self.playback_data());
         self.emit_timeupdate(true);
         if end_file_is_error(reason, error) {
@@ -1558,6 +1598,14 @@ impl Worker {
     }
 
     fn on_property(&mut self, name: &str, value: &Value) {
+        if self.state == "error" || self.state == "stopped" {
+            return;
+        }
+        if !self.ready_emitted
+            && matches!(name, "time-pos" | "duration" | "pause" | "paused-for-cache")
+        {
+            return;
+        }
         match name {
             "time-pos" => self.emit_timeupdate(false),
             "duration" => self.emit("durationchange", self.playback_data()),
@@ -1612,6 +1660,18 @@ impl Worker {
         self.bool_property("pause").unwrap_or(true)
     }
 
+    fn active_playback_state(&self) -> &'static str {
+        if self.bool_property("seeking") == Some(true) {
+            "seeking"
+        } else if self.paused_now() {
+            "paused"
+        } else if self.bool_property("paused-for-cache") == Some(true) {
+            "buffering"
+        } else {
+            "playing"
+        }
+    }
+
     fn number_property(&self, name: &str) -> Option<f64> {
         self.mpv
             .get(name)
@@ -1643,13 +1703,34 @@ impl Worker {
             .number_property("duration")
             .and_then(finite)
             .filter(|value| *value >= 0.0);
+        let cache = if self.session.started {
+            self.mpv.get("demuxer-cache-state").unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        let seeking = self.session.started && self.bool_property("seeking") == Some(true);
+        let buffering =
+            self.session.started && self.bool_property("paused-for-cache") == Some(true);
+        // Never allow an early play command or cache event to imply first-frame readiness.
+        let state = if matches!(self.state.as_str(), "error" | "stopped" | "ended") {
+            self.state.as_str()
+        } else if !self.ready_emitted {
+            "loading"
+        } else {
+            self.active_playback_state()
+        };
         json!({
             "currentTime": current,
             "duration": duration,
             "paused": self.paused_now(),
-            "state": self.state,
+            "state": state,
             "fullscreen": self.video.as_ref().is_some_and(VideoWindow::is_fullscreen),
-            "readyState": if self.ready_emitted { 4 } else { 1 },
+            "readyState": if !self.ready_emitted { 0 } else if seeking || buffering { 2 } else { 4 },
+            "bufferedRanges": cache_ranges(&cache, duration),
+            "cacheBytes": cache.get("fw-bytes").and_then(Value::as_u64),
+            "cacheBufferingState": if self.session.started { self.number_property("cache-buffering-state").filter(|n| (0.0..=100.0).contains(n)) } else { None },
+            "buffering": buffering,
+            "seeking": seeking,
         })
     }
 
@@ -1763,6 +1844,9 @@ impl Worker {
     }
 
     fn emit_timeupdate(&mut self, force: bool) {
+        if !self.session.started && self.state != "error" && self.state != "ended" {
+            return;
+        }
         if !force
             && self
                 .last_timeupdate
@@ -1837,6 +1921,7 @@ fn configured_mpv(dll: &Path, hwnd: HWND, vo: &str) -> Result<Mpv, String> {
         ("input-vo-keyboard", "no"),
         ("osc", "no"),
         ("terminal", "no"),
+        ("network-timeout", "150"),
         ("volume-max", "100"),
     ] {
         mpv.option(name, value)?;
@@ -1894,6 +1979,35 @@ fn finite(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+// mpv reports actual cached demuxer timestamp ranges, including disjoint
+// ranges after a seek. Never synthesize coverage from the file duration.
+fn cache_ranges(cache: &Value, duration: Option<f64>) -> Vec<[f64; 2]> {
+    let mut ranges: Vec<[f64; 2]> = cache
+        .get("seekable-ranges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|range| {
+            let start = finite(range.get("start")?.as_f64()?)?.max(0.0);
+            let end = finite(range.get("end")?.as_f64()?)?;
+            let end = duration.map_or(end, |limit| end.min(limit));
+            (end > start).then_some([start, end])
+        })
+        .collect();
+    ranges.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut merged: Vec<[f64; 2]> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut() {
+            if range[0] <= last[1] {
+                last[1] = last[1].max(range[1]);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 fn finite_field(value: &Value, name: &str) -> Result<f64, String> {
     value
         .get(name)
@@ -1917,6 +2031,20 @@ fn bool_field(value: &Value, names: &[&str]) -> Result<bool, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cache_ranges_are_real_sorted_disjoint_and_bounded() {
+        let cache = json!({"seekable-ranges": [
+            {"start": 80, "end": 110}, {"start": 0, "end": 4},
+            {"start": 3, "end": 9}, {"start": 15, "end": 14},
+            {"start": -4, "end": 2}, {"start": 50, "end": null}
+        ]});
+        assert_eq!(
+            cache_ranges(&cache, Some(100.0)),
+            vec![[0.0, 9.0], [80.0, 100.0]]
+        );
+        assert!(cache_ranges(&json!({"cache-duration": 50}), None).is_empty());
+    }
 
     fn decoders() -> Vec<Value> {
         [

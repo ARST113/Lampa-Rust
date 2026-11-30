@@ -116,6 +116,106 @@ test("native-only default launches native, normalizes events and reports status"
   assert.equal(status.sessionId, started.sessionId);
 });
 
+test("validated artwork reaches native IPC without changing existing payloads", async (t) => {
+  const harness = setup(t);
+  const player = harness.window.LampaNativePlayer;
+  const thumbnail = "https://images.example.test/poster.jpg?token=abc&sig=def";
+  await player.play({
+    url: "https://example.test/movie.mkv",
+    thumbnail,
+  });
+  const payload = plain(
+    harness.invokes.find((entry) => entry.command === "native_player_play")
+      .payload,
+  );
+  assert.equal(payload.thumbnail, thumbnail);
+});
+
+test("Android state becomes timeupdate and converts camelCase playback fields", async (t) => {
+  const harness = setup(t);
+  const player = harness.window.LampaNativePlayer;
+  const updates = [];
+  player.on("timeupdate", (detail) => updates.push(detail));
+  await player.play({ url: "https://example.test/android.mp4" });
+
+  harness.emitNative({
+    event: "state",
+    payload: {
+      state: "paused",
+      backend: "media3",
+      playing: false,
+      paused: true,
+      positionMs: 12500,
+      durationMs: 60000,
+    },
+  });
+  harness.emitNative({
+    event: "state",
+    payload: {
+      state: "buffering",
+      backend: "media3",
+      playing: false,
+      paused: true,
+      positionMs: 13000,
+      durationMs: 60000,
+    },
+  });
+  await harness.flush();
+
+  assert.equal(updates.length, 2);
+  assert.equal(updates[0].currentTime, 12.5);
+  assert.equal(updates[0].duration, 60);
+  assert.equal(updates[0].positionMs, 12500);
+  assert.equal(updates[0].paused, true);
+  assert.equal(updates[0].state, "paused");
+  assert.equal(updates[1].state, "buffering");
+  harness.setInvokeHandler(async (command) => {
+    if (command === "native_player_status") {
+      return {
+        state: "buffering",
+        paused: true,
+        positionMs: 13000,
+        durationMs: 60000,
+      };
+    }
+    throw new Error("Unexpected command " + command);
+  });
+  assert.equal((await player.status()).state, "buffering");
+  assert.equal((await player.status()).currentTime, 13);
+  assert.equal(
+    harness.window.LampaPlayerCompat.EVENTS.includes("state"),
+    false,
+  );
+});
+
+test("implicit ready ignores Android loading, buffering and idle states", async (t) => {
+  const harness = setup(t);
+  const player = harness.window.LampaNativePlayer;
+  const ready = [];
+  player.on("ready", (detail) => ready.push(detail));
+  await player.play({ url: "https://example.test/android-loading.mp4" });
+
+  ["loading", "buffering", "idle"].forEach((state) => {
+    ["state", "timeupdate", "durationchange"].forEach((event) => {
+      harness.emitNative({
+        event,
+        payload: { state, currentTime: 0, duration: 100 },
+      });
+    });
+  });
+  await harness.flush();
+  assert.equal(ready.length, 0);
+
+  harness.emitNative({
+    event: "state",
+    payload: { state: "playing", paused: false, currentTime: 1, duration: 100 },
+  });
+  await harness.flush();
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].implicit, true);
+  assert.equal(ready[0].state, "playing");
+});
+
 test("native tracks, subtitle and fullscreen events keep their payloads", async (t) => {
   const harness = setup(t);
   const player = harness.window.LampaNativePlayer;
@@ -343,6 +443,82 @@ test("play after ended starts a fresh native session", async (t) => {
   });
   assert.equal((await replayReady).sessionId, second.sessionId);
   assert.equal(harness.html5Creations, 0);
+});
+
+test("Android ended state emits ended once in either event order and allows replay", async (t) => {
+  const harness = setup(t);
+  const player = harness.window.LampaNativePlayer;
+  const ended = [];
+  player.on("ended", (detail) => ended.push(detail));
+  const first = await player.play({
+    url: "https://example.test/android-end.mp4",
+  });
+  harness.emitNative({ type: "ready", data: { state: "playing" } });
+
+  harness.emitNative({
+    event: "state",
+    payload: {
+      state: "ended",
+      paused: true,
+      positionMs: 100000,
+      durationMs: 100000,
+    },
+  });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  await harness.flush();
+
+  const firstEnded = ended.filter(
+    (detail) => detail.sessionId === first.sessionId,
+  );
+  assert.equal(firstEnded.length, 1);
+  assert.equal(firstEnded[0].state, "ended");
+  assert.equal(firstEnded[0].currentTime, 100);
+  assert.equal((await player.status()).state, "ended");
+  await assert.rejects(player.command("play", {}), { code: "ERR_NO_SESSION" });
+
+  const replayReady = once(player, "ready");
+  const second = await player.play({
+    url: "https://example.test/android-end.mp4",
+  });
+  assert.notEqual(second.sessionId, first.sessionId);
+  assert.equal(second.state, "starting");
+  assert.equal(
+    harness.invokes.filter((entry) => entry.command === "native_player_play")
+      .length,
+    2,
+  );
+  harness.emitNative({
+    type: "ready",
+    payload: { sessionId: second.nativeId, state: "playing" },
+  });
+  assert.equal((await replayReady).sessionId, second.sessionId);
+
+  harness.emitNative({
+    event: "ended",
+    payload: { sessionId: second.nativeId, duration: 100 },
+  });
+  harness.emitNative({
+    event: "state",
+    payload: {
+      sessionId: second.nativeId,
+      state: "ended",
+      paused: true,
+      positionMs: 100000,
+      durationMs: 100000,
+    },
+  });
+  harness.emitNative({
+    event: "ended",
+    payload: { sessionId: second.nativeId, duration: 100 },
+  });
+  await harness.flush();
+
+  const secondEnded = ended.filter(
+    (detail) => detail.sessionId === second.sessionId,
+  );
+  assert.equal(secondEnded.length, 1);
+  assert.equal(ended.length, 2);
 });
 
 test("stop before play resolves cancels the launch without guessing a native id", async (t) => {
@@ -853,7 +1029,7 @@ test("native playback errors are final and never recurse into Lampa.Player.play"
   assert.equal(error.code, "ERR_DECODER");
   assert.equal(error.recovered, false);
   assert.equal(error.fallback, undefined);
-  assert.equal(commands(harness, "stop").length, 0);
+  assert.equal(commands(harness, "stop").length, 1);
 
   harness.emitNative({ type: "error", payload: { error: "Late error" } });
   harness.emitNative({ type: "ready", payload: {} });
@@ -906,10 +1082,25 @@ test("native ready timeout is a final error without HTML5 fallback", async (t) =
   const failure = once(player, "error");
   await player.play({ url: "https://example.test/a.mp4" });
   assert.equal((await failure).code, "ERR_NATIVE_READY_TIMEOUT");
+  assert.equal(commands(harness, "stop").length, 1);
   assert.equal((await player.status()).state, "error");
   assert.equal(harness.originalPlayCalls.length, 0);
   assert.equal(harness.html5Creations, 0);
   assert.equal(harness.lampa.Player.opened(), false);
+});
+
+test("an error state update before the fatal event still reports the error and releases the native player", async (t) => {
+  const harness = setup(t);
+  const player = harness.window.LampaNativePlayer;
+  await player.play({ url: "https://example.test/stream.mkv" });
+  const failure = once(player, "error");
+  harness.emitNative({ type: "timeupdate", payload: { state: "error", paused: true, currentTime: 0 } });
+  harness.emitNative({ type: "error", payload: { code: "ERR_MPV_END_FILE", message: "HTTP error", fatal: true } });
+  assert.equal((await failure).code, "ERR_MPV_END_FILE");
+  harness.emitNative({ type: "error", payload: { code: "ERR_MPV_END_FILE", message: "duplicate", fatal: true } });
+  await harness.flush();
+  assert.equal(commands(harness, "stop").length, 1);
+  assert.equal((await player.status()).state, "error");
 });
 
 test("all playback commands stay on the native backend", async (t) => {

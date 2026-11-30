@@ -14,6 +14,7 @@ function setup({
   invoke = async () => true,
   listen,
   userAgent = "Desktop",
+  beforeLoad,
 } = {}) {
   const listeners = new Map();
   const errors = [];
@@ -38,9 +39,42 @@ function setup({
       },
     },
   });
+  beforeLoad?.(context);
   vm.runInContext(source, context);
   return { context, listeners, errors, emit, removed: () => removed };
 }
+
+test("nativePlayer is lazy, returns the current bridge and keeps the API frozen", () => {
+  let getterReads = 0;
+  const { context } = setup({
+    beforeLoad(window) {
+      Object.defineProperty(window, "LampaNativePlayer", {
+        configurable: true,
+        get() {
+          getterReads++;
+          return undefined;
+        },
+      });
+    },
+  });
+  assert.equal(getterReads, 0);
+  assert.equal(Object.isFrozen(context.electronAPI), true);
+  assert.equal(
+    Object.getOwnPropertyDescriptor(context.electronAPI, "nativePlayer")
+      .configurable,
+    false,
+  );
+  assert.throws(() => context.electronAPI.nativePlayer, /LampaNativePlayer/);
+  assert.equal(getterReads, 1);
+
+  const nativePlayer = { play() {} };
+  Object.defineProperty(context, "LampaNativePlayer", {
+    configurable: true,
+    value: nativePlayer,
+  });
+  assert.equal(context.electronAPI.nativePlayer, nativePlayer);
+  assert.equal(Object.isFrozen(context.electronAPI), true);
+});
 
 test("filesystem compatibility never returns a truthy Promise from existsSync", async () => {
   const calls = [];

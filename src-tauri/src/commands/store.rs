@@ -25,6 +25,10 @@ pub fn store_set_trusted(
     app: AppHandle,
 ) -> Result<(), AppError> {
     state.require_trusted(&window)?;
+    #[cfg(not(target_os = "android"))]
+    if key == crate::state::LAMPA_URL_KEY {
+        state.require_local_app(&window)?;
+    }
     crate::store::set_app_settings(&app, &key, value).map_err(AppError::new)?;
     let snapshot = crate::store::snapshot_app_settings(&app).map_err(AppError::new)?;
     sync_state(&state, &snapshot)

@@ -44,6 +44,15 @@ android {
             }
         }
         getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            ndk {
+                abiFilters.add("arm64-v8a")
+            }
+            packaging {
+                jniLibs.useLegacyPackaging = false
+            }
             optimization {
                enable = true
             }

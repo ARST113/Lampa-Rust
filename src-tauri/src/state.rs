@@ -34,6 +34,7 @@ impl Default for PersistedState {
 pub struct AppState {
     path: PathBuf,
     data: Arc<Mutex<PersistedState>>,
+    navigation_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -58,11 +59,16 @@ impl AppState {
         Ok(Self {
             path,
             data: Arc::new(Mutex::new(data)),
+            navigation_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
     pub fn lampa_url(&self) -> String {
         self.data.lock().lampa_url.clone()
+    }
+
+    pub(crate) fn navigation_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.navigation_lock
     }
 
     pub(crate) fn update_lampa_url_memory(&self, value: &str) -> Result<(), AppError> {

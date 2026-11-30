@@ -5,7 +5,7 @@ import android.os.Bundle
 import com.brouken.player.PlayerActivity as ReferencePlayerActivity
 
 /** Full ARX/Just Plus player UI; NativePlayer only observes and controls it. */
-class PlayerActivity : ReferencePlayerActivity() {
+open class PlayerActivity : ReferencePlayerActivity() {
     internal var playbackGeneration: Int = -1
         private set
 

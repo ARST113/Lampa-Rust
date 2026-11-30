@@ -129,12 +129,36 @@ test("reloading classic scripts is idempotent and keeps one create listener", (t
   const contract = harness.window.LampaPlayerCompat;
   const player = harness.window.LampaNativePlayer;
   const initializer = harness.window.LampaCompatInitializer;
+  const playlist = harness.lampa.Player.playlist;
+  const playpause = harness.lampa.PlayerVideo.playpause;
   loadAll(harness);
 
   assert.equal(harness.window.LampaPlayerCompat, contract);
   assert.equal(harness.window.LampaNativePlayer, player);
   assert.equal(harness.window.LampaCompatInitializer, initializer);
+  assert.equal(harness.lampa.Player.playlist, playlist);
+  assert.equal(harness.lampa.PlayerVideo.playpause, playpause);
   assert.equal(harness.playerListener.count("create"), 1);
+});
+
+test("повторный init переносит обёртки на новый объект Lampa без дублей", async (t) => {
+  const harness = setup(t);
+  const previous = harness.lampa;
+  const lampa = harness.setLampa();
+  assert.equal(harness.window.LampaCompatInitializer.init(), true);
+  const playlist = lampa.Player.playlist;
+  const playpause = lampa.PlayerVideo.playpause;
+  assert.equal(harness.window.LampaCompatInitializer.init(), true);
+  assert.equal(lampa.Player.playlist, playlist);
+  assert.equal(lampa.PlayerVideo.playpause, playpause);
+  assert.equal(previous.Player.listener.count("create"), 1);
+  assert.equal(lampa.Player.listener.count("create"), 1);
+
+  const list = ["https://example.test/one.mp4"];
+  assert.equal(lampa.Player.playlist(list), lampa.Player);
+  assert.equal(lampa.Player.playlistCalls.length, 1);
+  assert.equal(lampa.PlayerVideo.playpause(), "playpause");
+  assert.equal(lampa.PlayerVideoCalls.length, 1);
 });
 
 test("wrapped Player.play routes valid requests native without invoking the original player", async (t) => {
@@ -176,6 +200,61 @@ test("wrapped Player.play routes valid requests native without invoking the orig
       },
     ],
   });
+});
+
+test("Lampa artwork prefers card backdrops and resolves TMDB paths through Lampa.Api.img", async (t) => {
+  const harness = setup(t);
+  const imageCalls = [];
+  harness.lampa.Api = {
+    img(source, size) {
+      imageCalls.push({ source, size });
+      return "https://image.tmdb.org/t/p/" + size + source;
+    },
+  };
+  await harness.lampa.Player.play({
+    url: "https://example.test/movie.mkv",
+    card: {
+      backdrop_path: "/backdrop.jpg",
+      poster_path: "/poster.jpg",
+      background_image: "https://images.example.test/background.jpg",
+    },
+    thumbnail: "https://images.example.test/fallback.jpg",
+  });
+  await waitFor(() => nativePlays(harness).length === 1);
+  assert.equal(
+    nativePlays(harness)[0].payload.thumbnail,
+    "https://image.tmdb.org/t/p/w1280/backdrop.jpg",
+  );
+  assert.deepEqual(imageCalls, [{ source: "/backdrop.jpg", size: "w1280" }]);
+  assert.equal(harness.originalPlayCalls.length, 0);
+  assert.equal(harness.html5Creations, 0);
+});
+
+test("Lampa artwork resolves relative URLs, skips unsafe images and keeps valid query strings", async (t) => {
+  const harness = setup(t);
+  await harness.lampa.Player.play({
+    url: "https://example.test/movie.mkv",
+    movie: {
+      desktopBackdrop: "https://user:pass@images.example.test/unsafe.jpg",
+      background_image:
+        "//images.example.test/background.jpg?token=abc&sig=def",
+    },
+  });
+  await waitFor(() => nativePlays(harness).length === 1);
+  assert.equal(
+    nativePlays(harness)[0].payload.thumbnail,
+    "https://images.example.test/background.jpg?token=abc&sig=def",
+  );
+
+  await harness.lampa.Player.play({
+    url: "https://example.test/movie-2.mkv",
+    movie: { img: "/art/poster.jpg" },
+  });
+  await waitFor(() => nativePlays(harness).length === 2);
+  assert.equal(
+    nativePlays(harness)[1].payload.thumbnail,
+    "https://tauri.localhost/art/poster.jpg",
+  );
 });
 
 test("Lampa false subtitles mean no external subtitle files", async (t) => {
@@ -496,6 +575,215 @@ test("CardResume-compatible events carry card data and throttle updates", async 
   assert.equal(last.reason, "ended");
   assert.equal(last.position, 100);
   assert.equal(last.duration, 100);
+});
+
+test("resume:update несёт paused/state и пауза не подавляется throttle", async (t) => {
+  const harness = setup(t, {
+    compatOptions: { resumeInterval: 60000 },
+  });
+  const cards = [];
+  harness.lampa.Listener.follow("card", (payload) => cards.push(payload));
+  await harness.lampa.Player.play({
+    url: "https://example.test/resume-state.mp4",
+    timeline: { time: 5 },
+  });
+  await waitFor(() => nativePlays(harness).length === 1);
+
+  harness.emitNative({
+    event: "ready",
+    payload: {
+      state: "playing",
+      playing: true,
+      paused: false,
+      positionMs: 5000,
+      durationMs: 100000,
+    },
+  });
+  harness.emitNative({
+    event: "timeupdate",
+    payload: { currentTime: 6, duration: 100, paused: false, state: "playing" },
+  });
+  harness.emitNative({
+    event: "state",
+    payload: {
+      state: "paused",
+      playing: false,
+      paused: true,
+      positionMs: 7000,
+      durationMs: 100000,
+      backend: "media3",
+    },
+  });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  await harness.flush();
+
+  const ready = cards.find((payload) => payload.type === "resume");
+  assert.equal(ready.position, 5);
+  assert.equal(ready.duration, 100);
+  assert.equal(ready.paused, false);
+  assert.equal(ready.state, "playing");
+  const updates = cards.filter((payload) => payload.type === "resume:update");
+  assert.equal(updates.length, 2);
+  assert.equal(updates[1].position, 7);
+  assert.equal(updates[1].paused, true);
+  assert.equal(updates[1].state, "paused");
+  const end = cards.find((payload) => payload.type === "resume:end");
+  assert.equal(end.paused, true);
+  assert.equal(end.state, "ended");
+});
+
+test("native ended включает следующий элемент playlist_next без HTML5 и дубля", async (t) => {
+  const harness = setup(t, { storage: { playlist_next: "true" } });
+  const firstUrl = "https://example.test/series-1.mp4";
+  const secondUrl = "https://example.test/series-2.mp4";
+  const playlist = [
+    { url: firstUrl },
+    { url: secondUrl, title: "Series episode 2" },
+  ];
+  const card = { id: 12, title: "Series" };
+  const movie = { id: 12, title: "Series movie" };
+  const headers = { Referer: "https://example.test/", "X-Token": "keep" };
+  const subtitles = [{ url: "https://example.test/ru.srt", language: "ru" }];
+  await harness.lampa.Player.play({
+    url: firstUrl,
+    card,
+    movie,
+    title: "Series",
+    headers,
+    subtitles,
+    timeline: { time: 45, hash: "episode-1" },
+    position: 45,
+  });
+  await waitFor(() => nativePlays(harness).length === 1);
+  harness.lampa.Player.playlist(playlist);
+  assert.equal(harness.playlistCalls.length, 1);
+  assert.equal(harness.playlistCalls[0], playlist);
+
+  harness.emitNative({
+    event: "ready",
+    payload: { state: "playing", paused: false, currentTime: 45 },
+  });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  await waitFor(() => nativePlays(harness).length === 2);
+  await harness.flush();
+
+  assert.equal(nativePlays(harness).length, 2);
+  assert.equal(harness.originalPlayCalls.length, 0);
+  assert.equal(harness.html5Creations, 0);
+  const next = plain(nativePlays(harness)[1].payload);
+  assert.equal(next.url, secondUrl);
+  assert.equal(next.startTime, 0);
+  assert.equal(next.title, "Series episode 2");
+  assert.notEqual(next.title, "Series");
+  assert.equal(next.headers.Referer, headers.Referer);
+  assert.equal(next.headers["X-Token"], "keep");
+  assert.deepEqual(next.subtitles, [
+    {
+      url: "https://example.test/ru.srt",
+      language: "ru",
+      lang: "ru",
+    },
+  ]);
+
+  harness.emitNative({
+    event: "ready",
+    payload: { state: "playing", paused: false, currentTime: 0 },
+  });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  await harness.flush();
+  assert.equal(nativePlays(harness).length, 2);
+});
+
+test("PlayerVideo делегирует native команды и вызывает original вне сессии", async (t) => {
+  const harness = setup(t);
+  const video = harness.lampa.PlayerVideo;
+  assert.equal(video.playpause(), "playpause");
+  assert.equal(video.play(), "play");
+  assert.equal(video.pause(), "pause");
+  assert.equal(video.to(3), "to");
+  assert.equal(video.rewind(), "rewind");
+  assert.equal(video.speed(2), "speed");
+  assert.equal(video.volume(0.5), "volume");
+  const originalCalls = harness.videoCalls.length;
+  assert.equal(harness.invokes.length, 0);
+
+  await harness.lampa.Player.play({
+    url: "https://example.test/controls.mp4",
+    timeline: { time: 12 },
+  });
+  await waitFor(() => nativePlays(harness).length === 1);
+  harness.emitNative({
+    event: "ready",
+    payload: { state: "paused", paused: true, currentTime: 12, duration: 100 },
+  });
+  await video.playpause();
+  await video.play();
+  await video.pause();
+  await video.to(42);
+  await video.speed("default");
+  await video.volume(1.8);
+  harness.emitNative({
+    event: "timeupdate",
+    payload: { state: "paused", paused: true, currentTime: 42, duration: 100 },
+  });
+  await video.rewind();
+  await harness.flush();
+
+  const commands = harness.invokes
+    .filter((entry) => entry.command === "native_player_command")
+    .map((entry) => ({
+      action: entry.payload.action,
+      payload: plain(entry.payload.payload),
+    }));
+  assert.deepEqual(commands, [
+    { action: "play", payload: {} },
+    { action: "play", payload: {} },
+    { action: "pause", payload: {} },
+    { action: "seek", payload: { position: 42 } },
+    { action: "speed", payload: { speed: 1 } },
+    { action: "volume", payload: { volume: 1 } },
+    { action: "seek", payload: { position: 32 } },
+  ]);
+  assert.equal(harness.videoCalls.length, originalCalls);
+
+  harness.emitNative({ event: "ended", payload: { duration: 100 } });
+  await harness.flush();
+  assert.equal(video.to(9), "to");
+  assert.equal(harness.videoCalls.length, originalCalls + 1);
+  assert.equal(
+    harness.invokes.filter((entry) => entry.command === "native_player_command")
+      .length,
+    commands.length,
+  );
+});
+
+test("ошибка PlayerVideo показывается через Noty без rejection наружу", async (t) => {
+  const harness = setup(t);
+  harness.setInvokeHandler(async (command) => {
+    if (command === "native_player_capabilities")
+      return { available: true, supported: true };
+    if (command === "native_player_play") return { sessionId: "native-ui" };
+    if (command === "native_player_command")
+      throw new Error("UI command failed");
+    throw new Error("Unexpected command " + command);
+  });
+  await harness.lampa.Player.play({
+    url: "https://example.test/ui-error.mp4",
+  });
+  await waitFor(() => nativePlays(harness).length === 1);
+  harness.emitNative({
+    event: "ready",
+    payload: { state: "paused", paused: true },
+  });
+
+  await assert.doesNotReject(harness.lampa.PlayerVideo.volume(0.5));
+  await harness.flush();
+  assert.equal(harness.notices.length, 1);
+  assert.match(harness.notices[0].message, /UI command failed/);
+  assert.equal(harness.originalPlayCalls.length, 0);
+  assert.equal(harness.html5Creations, 0);
 });
 
 test("native errors fail closed, show Noty and never recurse into Lampa.Player.play", async (t) => {

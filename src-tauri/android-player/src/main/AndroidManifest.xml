@@ -102,6 +102,15 @@
         </activity>
 
         <activity
+            android:name="org.lampa.player.LampaPlayerActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode|touchscreen"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:supportsPictureInPicture="true"
+            android:theme="@style/Theme.Player.Lampa"
+            tools:targetApi="n" />
+
+        <activity
             android:name="com.brouken.player.ErrorActivity"
             android:excludeFromRecents="true"
             android:exported="false"

@@ -1764,6 +1764,10 @@ public class PlayerActivity extends Activity {
         dimOverlay = findViewById(R.id.dim_overlay);
         mAudioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         playerView = findViewById(R.id.video_view);
+        if (lampaSession) {
+            final View shutter = playerView.findViewById(androidx.media3.ui.R.id.exo_shutter);
+            if (shutter != null) shutter.setBackgroundColor(Color.TRANSPARENT);
+        }
         arxAmbientLight = new ArxAmbientLight(this, playerView.getVideoSurfaceView());
         createStartupSplash();
         // Built with the view rather than with the player: it paints from a file and asks for the
@@ -4371,6 +4375,7 @@ public class PlayerActivity extends Activity {
             // over it, and a tap there expands the window instead of reaching our views.
             hideSkipPill();
             hideSwipeToUnlock();
+            hideStartupSplash(false);
             setSpeedBoostIndicatorVisible(false);
             updateRoomBadge();
             updateOverlayClock();
@@ -12951,6 +12956,12 @@ public class PlayerActivity extends Activity {
                     // Not the guest's to honour: it would report this playback to a launcher on their
                     // device that never asked for it.
                     copy.remove(API_RETURN_RESULT);
+                    if (lampaSession) {
+                        copy.remove(API_THUMBNAIL);
+                    } else if (copy.get(API_THUMBNAIL) instanceof String) {
+                        copy.putString(API_THUMBNAIL, Utils.uriToReportString(
+                                Uri.parse((String) copy.get(API_THUMBNAIL))));
+                    }
                     // Start them where the room actually is rather than where its host began — but
                     // only refresh a position the launcher already sent. Adding the key to a session
                     // that had none is what flips handleViewIntent into api mode, and a guest must
@@ -12997,7 +13008,7 @@ public class PlayerActivity extends Activity {
                     // handed straight to the other client's player and into the room list it publishes,
                     // where it shows as a broken image.
                     .put("poster", Utils.isSupportedNetworkUri(apiThumbnailUri)
-                            ? apiThumbnailUri.toString() : "")
+                            ? Utils.uriToReportString(apiThumbnailUri) : "")
                     .put("tmdb", tmdb)
                     .put("source", "tmdb")
                     .put("type", apiSeason > 0 ? "tv" : "movie");
@@ -13943,7 +13954,7 @@ public class PlayerActivity extends Activity {
 
     private void readLampaIntent(final Intent intent) {
         final boolean wasApiSession = apiAccess || lampaSession;
-        lampaSession = intent != null && intent.hasExtra(EXTRA_LAMPA_GENERATION);
+        lampaSession = isLampaSession() || (intent != null && intent.hasExtra(EXTRA_LAMPA_GENERATION));
         lampaAutoplay = true;
         lampaRepeat = false;
         lampaSubtitlesEnabled = true;
@@ -15833,6 +15844,7 @@ public class PlayerActivity extends Activity {
             frameRendered = true;
             // The first actual video frame wins, not STATE_READY: video can be READY
             // while the renderer is still waiting to paint its output surface.
+            sealLampaPlaybackSurface();
             hideStartupSplash(true);
         }
 
@@ -16292,6 +16304,7 @@ public class PlayerActivity extends Activity {
                 applyArxPicture();
                 // Audio-only items do not produce onRenderedFirstFrame().
                 if (player.getVideoFormat() == null) {
+                    sealLampaPlaybackSurface();
                     hideStartupSplash(true);
                 }
                 frameRendered = true;
@@ -19492,7 +19505,7 @@ public class PlayerActivity extends Activity {
      */
     private void createStartupSplash() {
         startupSplash = new FrameLayout(this);
-        startupSplash.setBackgroundColor(Color.rgb(9, 10, 14));
+        startupSplash.setBackgroundColor(lampaSession ? Color.TRANSPARENT : Color.rgb(9, 10, 14));
         startupSplash.setVisibility(View.GONE);
         startupSplash.setClickable(false);
         startupSplash.setFocusable(false);
@@ -19508,7 +19521,8 @@ public class PlayerActivity extends Activity {
 
         final View scrim = new View(this);
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xB8000000, 0x98000000, 0xD9000000}));
+                lampaSession ? new int[]{0x33000000, 0x11000000, 0x55000000}
+                        : new int[]{0xB8000000, 0x98000000, 0xD9000000}));
         startupSplash.addView(scrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -19577,7 +19591,7 @@ public class PlayerActivity extends Activity {
         startupSplash.setVisibility(View.VISIBLE);
         startupSplash.bringToFront();
         startupTitle.setText(title == null ? "" : title.toString());
-        startupTitle.setVisibility(View.VISIBLE);
+        startupTitle.setVisibility(lampaSession ? View.GONE : View.VISIBLE);
         Glide.with(this).clear(startupArtwork);
         Glide.with(this).clear(startupLogo);
         startupArtwork.setImageDrawable(null);
@@ -19587,7 +19601,7 @@ public class PlayerActivity extends Activity {
         if (artwork != null) {
             Glide.with(this).load(artwork).into(startupArtwork);
         }
-        if (logo != null) {
+        if (!lampaSession && logo != null) {
             Glide.with(this).load(logo).listener(new RequestListener<Drawable>() {
                 @Override
                 public boolean onLoadFailed(GlideException e, Object model, Target<Drawable> target,
@@ -19608,6 +19622,15 @@ public class PlayerActivity extends Activity {
         }
     }
 
+    private void sealLampaPlaybackSurface() {
+        if (lampaSession) {
+            // The window stays translucent for the artwork handoff, but its content must not
+            // reveal the underlying Lampa layer around black frames or video letterboxes.
+            coordinatorLayout.setBackgroundColor(Color.BLACK);
+            getWindow().getDecorView().setBackgroundColor(Color.BLACK);
+        }
+    }
+
     private void hideStartupSplash(boolean animate) {
         if (startupSplash == null || !startupSplashPending) {
             return;
@@ -19621,7 +19644,7 @@ public class PlayerActivity extends Activity {
             Glide.with(this).clear(startupLogo);
             return;
         }
-        startupSplash.animate().alpha(0f).setDuration(220L).withEndAction(() -> {
+        startupSplash.animate().alpha(0f).setDuration(lampaSession ? 120L : 220L).withEndAction(() -> {
             if (!startupSplashPending) {
                 startupSplash.setVisibility(View.GONE);
                 startupSplash.setAlpha(1f);

@@ -278,6 +278,62 @@
     });
   }
 
+  function normalizeThumbnail(value) {
+    if (value === undefined || value === null) return undefined;
+    if (typeof value !== "string") {
+      throw new PlayerError("ERR_PLAY_THUMBNAIL", "thumbnail must be a string");
+    }
+    if (
+      new root.TextEncoder().encode(value).length > 16 * 1024 ||
+      value.split("").some(function (character) {
+        var code = character.charCodeAt(0);
+        return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+      })
+    ) {
+      throw new PlayerError(
+        "ERR_PLAY_THUMBNAIL",
+        "thumbnail must be a non-empty URL of at most 16 KiB without control characters",
+      );
+    }
+    var thumbnail = value.trim();
+    if (!thumbnail) {
+      throw new PlayerError(
+        "ERR_PLAY_THUMBNAIL",
+        "thumbnail must be a non-empty URL",
+      );
+    }
+    var parsed;
+    try {
+      parsed = new root.URL(thumbnail);
+    } catch {
+      throw new PlayerError(
+        "ERR_PLAY_THUMBNAIL",
+        "thumbnail must be an absolute URL",
+      );
+    }
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      !parsed.hostname ||
+      parsed.username ||
+      parsed.password
+    ) {
+      throw new PlayerError(
+        "ERR_PLAY_THUMBNAIL",
+        "thumbnail must use http or https, include a host, and omit userinfo",
+      );
+    }
+    return thumbnail;
+  }
+
+  function redactThumbnail(value) {
+    try {
+      var parsed = new root.URL(value);
+      return parsed.protocol + "//" + parsed.host + parsed.pathname;
+    } catch {
+      return "[invalid-artwork]";
+    }
+  }
+
   function normalizePlayRequest(request) {
     if (!isObject(request)) {
       throw new PlayerError("ERR_PLAY_REQUEST", "play expects an object");
@@ -314,6 +370,10 @@
           ? undefined
           : normalizeMode(request.mode),
     };
+
+    if (request.thumbnail !== undefined && request.thumbnail !== null) {
+      result.thumbnail = normalizeThumbnail(request.thumbnail);
+    }
 
     var audioTrack =
       request.audio_track !== undefined
@@ -420,6 +480,7 @@
       request.fullscreen,
       request.rect,
       request.window_label,
+      request.thumbnail ? redactThumbnail(request.thumbnail) : null,
     ]);
   }
 
@@ -878,6 +939,7 @@
     normalizeMode: normalizeMode,
     normalizeHeaders: normalizeHeaders,
     normalizeSubtitles: normalizeSubtitles,
+    normalizeThumbnail: normalizeThumbnail,
     normalizePlayRequest: normalizePlayRequest,
     requestFingerprint: requestFingerprint,
     normalizeCommand: normalizeCommand,

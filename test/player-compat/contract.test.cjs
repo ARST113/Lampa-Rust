@@ -172,6 +172,49 @@ test("play fingerprints include tracks, playback options and window geometry", (
   );
 });
 
+test("thumbnail validation preserves signed query strings and enforces the byte limit", () => {
+  const { window } = contract();
+  const C = window.LampaPlayerCompat;
+  const prefix = "https://images.example.test/";
+  const exactLimit = prefix + "a".repeat(16 * 1024 - Buffer.byteLength(prefix));
+  const signed = "https://images.example.test/backdrop.jpg?token=abc&sig=def";
+  assert.equal(C.normalizeThumbnail(signed), signed);
+  assert.equal(C.normalizeThumbnail(exactLimit), exactLimit);
+  assert.equal(
+    C.normalizePlayRequest({ url: "x", thumbnail: signed }).thumbnail,
+    signed,
+  );
+  assert.equal(
+    C.normalizePlayRequest({ url: "x", thumbnail: null }).thumbnail,
+    undefined,
+  );
+  for (const thumbnail of [
+    exactLimit + "a",
+    "https://user:pass@images.example.test/poster.jpg",
+    "https://",
+    "file:///poster.jpg",
+    "https://images.example.test/poster.jpg\n",
+    42,
+  ]) {
+    assert.throws(() => C.normalizeThumbnail(thumbnail), {
+      code: "ERR_PLAY_THUMBNAIL",
+    });
+  }
+});
+
+test("play fingerprints redact thumbnail query strings and userinfo", () => {
+  const { window } = contract();
+  const C = window.LampaPlayerCompat;
+  const fingerprint = C.requestFingerprint(
+    C.normalizePlayRequest({
+      url: "https://example.test/movie.mkv",
+      thumbnail: "https://images.example.test/backdrop.jpg?token=abc&sig=def",
+    }),
+  );
+  assert.match(fingerprint, /https:\/\/images\.example\.test\/backdrop\.jpg/);
+  assert.doesNotMatch(fingerprint, /token|sig|abc|def/);
+});
+
 test("native envelopes and millisecond positions normalize without changing seconds", () => {
   const { window } = contract();
   const C = window.LampaPlayerCompat;
