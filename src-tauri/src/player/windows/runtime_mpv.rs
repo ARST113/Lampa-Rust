@@ -2601,4 +2601,134 @@ mod tests {
         assert!(end_file_is_error(END_FILE_REASON_EOF, -14));
         assert!(!finite(f64::NAN).is_some());
     }
+
+    /// End-to-end proof for header-gated HLS: an origin that answers 403 unless
+    /// the Referer matches is played only when every manifest child URI is
+    /// rewritten through the loopback header proxy.
+    #[test]
+    #[ignore = "requires the bundled DLL and LAMPA_HLS_QA media"]
+    fn bundled_libmpv_plays_hls_through_the_header_proxy() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let fixture = PathBuf::from(
+            std::env::var_os("LAMPA_HLS_QA").expect("LAMPA_HLS_QA must point at the HLS QA folder"),
+        );
+        let segment = std::fs::read(fixture.join("seg1.ts")).expect("HLS QA segment is readable");
+        let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:2.0,\nseg1.ts\n#EXT-X-ENDLIST\n".to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        let server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if server_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                let authorized = request
+                    .lines()
+                    .any(|line| line.eq_ignore_ascii_case("referer: https://player.test/"));
+                let target = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/")
+                    .to_string();
+                let _ = if !authorized {
+                    write!(
+                        stream,
+                        "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if target.starts_with("/live/master.m3u8") {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        playlist.len()
+                    )
+                    .and_then(|_| stream.write_all(playlist.as_bytes()))
+                } else if target.starts_with("/live/seg1.ts") {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        segment.len()
+                    )
+                    .and_then(|_| stream.write_all(&segment))
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                let _ = stream.flush();
+            }
+        });
+
+        let proxy = proxy::HeaderProxy::start(
+            Url::parse(&format!("http://{address}/live/master.m3u8")).unwrap(),
+            &HttpHeaders(vec![protocol::HttpHeader {
+                name: "Referer".into(),
+                value: "https://player.test/".into(),
+            }]),
+        )
+        .unwrap();
+
+        let mut mpv = Mpv::load(&bundled_libmpv_path()).unwrap();
+        for (name, value) in [
+            ("config", "no"),
+            ("load-scripts", "no"),
+            ("ytdl", "no"),
+            ("vo", "null"),
+            ("ao", "null"),
+            ("hwdec", "no"),
+            ("idle", "yes"),
+        ] {
+            mpv.option(name, value).unwrap();
+        }
+        mpv.initialize().unwrap();
+        mpv.command(&["loadfile", proxy.url(), "replace"]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "libmpv did not load the header-gated HLS manifest"
+            );
+            match mpv.wait_event(0.05).id {
+                EVENT_FILE_LOADED => break,
+                EVENT_END_FILE => panic!("header-gated HLS manifest failed to load"),
+                EVENT_SHUTDOWN => panic!("libmpv shut down before loading HLS"),
+                _ => {}
+            }
+        }
+        let duration = mpv
+            .get("duration")
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0);
+        assert!(duration >= 1.5, "HLS duration was {duration}");
+        let has_video = mpv
+            .get("track-list")
+            .and_then(|value| value.as_array().cloned())
+            .is_some_and(|tracks| {
+                tracks.iter().any(|track| {
+                    track.get("type").and_then(Value::as_str) == Some("video")
+                        && track.get("selected").and_then(Value::as_bool) == Some(true)
+                })
+            });
+        assert!(has_video, "HLS segment produced no selected video track");
+        mpv.destroy();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(address);
+        server.join().unwrap();
+        drop(proxy);
+    }
 }

@@ -80,7 +80,8 @@
       waiting: true, destroyed: false, started: false, session: null, error: null,
       seek: null, seeking: false, ended: false, buffered: [], cacheBytes: null,
       cacheBufferingState: null, buffering: false, nativeState: "loading",
-      pendingSubOff: null, failed: false, launch: null };
+      pendingSubOff: null, failed: false, launch: null, pauseIntent: null,
+      seekIntent: null, playing: false, lastNativeTime: 0 };
     const subscriptions = [];
     const emit = (type, extra) => {
       if (state.destroyed) return;
@@ -100,22 +101,40 @@
       emit("error");
       L.Noty?.show?.(state.error.message);
     }
-    function command(action, payload = {}) {
+    function command(action, payload = {}, onError) {
       if (!state.started || state.destroyed || active !== el) return Promise.resolve();
       // Lampa calls play() immediately after load(), before the asynchronous
       // native session even has an id. Queue UI changes behind that launch.
       return Promise.resolve(state.launch).then(() => {
         if (state.destroyed || state.failed || active !== el) return;
         return backend.command(action, payload);
-      }).catch(error => { if (!state.destroyed && !state.failed) L.Noty?.show?.(error.message || String(error)); });
+      }).catch(error => {
+        if (!state.destroyed && !state.failed) {
+          if (onError) onError(error);
+          L.Noty?.show?.(error.message || String(error));
+        }
+        return false;
+      });
     }
     function update(event) {
-      if (Number.isFinite(event.currentTime)) state.time = event.currentTime;
-      if (Number.isFinite(event.duration)) state.duration = event.duration;
-      if (typeof event.paused === "boolean") state.paused = event.paused;
-      if (typeof event.state === "string") state.nativeState = event.state;
+      const previousPaused = state.paused;
       const previousSeeking = state.seeking;
-      if (typeof event.seeking === "boolean") state.seeking = event.seeking;
+      const seek = state.seekIntent;
+      if (Number.isFinite(event.currentTime)) state.lastNativeTime = event.currentTime;
+      if (seek && seek.ack && event.seeking === false &&
+          Number.isFinite(event.currentTime) && (seek.observed || Math.abs(event.currentTime - seek.target) < 1)) {
+        clearTimeout(seek.timer);
+        state.seekIntent = null;
+      }
+      if (seek && event.seeking === true) seek.observed = true;
+      if (!state.seekIntent && Number.isFinite(event.currentTime)) state.time = event.currentTime;
+      if (Number.isFinite(event.duration)) state.duration = event.duration;
+      if (typeof event.paused === "boolean") {
+        if (state.pauseIntent && state.pauseIntent.value === event.paused) state.pauseIntent = null;
+        if (!state.pauseIntent) state.paused = event.paused;
+      }
+      if (typeof event.state === "string") state.nativeState = event.state;
+      if (typeof event.seeking === "boolean") state.seeking = !!state.seekIntent || event.seeking;
       if (typeof event.buffering === "boolean") state.buffering = event.buffering;
       const previousRanges = JSON.stringify(state.buffered);
       const previousBytes = state.cacheBytes;
@@ -129,6 +148,17 @@
       if (previousRanges !== JSON.stringify(state.buffered) || previousBytes !== state.cacheBytes ||
           previousPercent !== state.cacheBufferingState) emit("progress");
       if (previousSeeking !== state.seeking) emit(state.seeking ? "seeking" : "seeked");
+      if (previousPaused !== state.paused && state.ready && !state.ended) emit(state.paused ? "pause" : "play");
+    }
+    function playbackEvents() {
+      if (!state.ready) return;
+      const waiting = state.buffering || state.seeking || state.nativeState === "buffering" || state.nativeState === "loading";
+      if (waiting && !state.waiting) emit("waiting");
+      const playing = !waiting && !state.paused && !state.ended;
+      if (!waiting && state.waiting) emit("canplay");
+      if (playing && !state.playing) emit("playing");
+      state.waiting = waiting;
+      state.playing = playing;
     }
     function trackList(list, subtitle) {
       return (list || []).map((track, i) => {
@@ -161,32 +191,49 @@
     bind("ready", event => {
       update(event);
       if (state.ready) return;
-      state.ready = true; state.waiting = false;
+      state.ready = true;
       document.documentElement.classList.add(READY);
       sweep();
-      emit("loadedmetadata"); emit("durationchange"); emit("loadeddata"); emit("canplay");
-      emit("playing"); // Lampa uses this event to clear its loading spinner.
+      emit("loadedmetadata"); emit("durationchange"); emit("loadeddata");
+      playbackEvents();
       emit("timeupdate");
     });
     bind("durationchange", event => { update(event); if (state.ready) emit("durationchange"); });
     bind("timeupdate", event => {
-      const wasPaused = state.paused;
       update(event);
       if (!state.ready) return;
-      const waiting = state.buffering || state.seeking || event.state === "buffering" || event.state === "loading";
-      if (waiting !== state.waiting) { state.waiting = waiting; emit(waiting ? "waiting" : "playing"); }
-      if (wasPaused !== state.paused && !waiting) emit(state.paused ? "pause" : "play");
+      playbackEvents();
       emit("timeupdate");
     });
-    bind("ended", event => { update(event); state.paused = true; state.ended = true; emit("ended"); });
+    bind("ended", event => { state.ended = true; update(event); state.paused = true; state.playing = false; emit("ended"); });
     bind("error", event => { if (event.fatal !== false) fail(event.error || event); });
 
     define("src", () => state.src, value => { state.src = String(value || ""); });
     define("currentSrc", () => state.src);
     define("currentTime", () => state.time, value => {
-      const time = Math.max(0, Number(value) || 0);
+      if (!Number.isFinite(Number(value))) return;
+      const time = Math.min(state.duration > 0 ? state.duration : Infinity, Math.max(0, Number(value)));
       state.time = time; state.seek = time;
-      if (state.started) command("seek", { position: time });
+      if (state.started) {
+        if (state.seekIntent) clearTimeout(state.seekIntent.timer);
+        const intent = { target: time, ack: false, observed: false };
+        state.seekIntent = intent;
+        state.seeking = true;
+        state.playing = false;
+        const cancel = () => {
+          if (state.seekIntent !== intent || state.destroyed) return;
+          clearTimeout(intent.timer);
+          state.seekIntent = null;
+          state.seeking = false;
+          state.time = state.lastNativeTime;
+          emit("seeked");
+        };
+        intent.timer = setTimeout(cancel, 160000);
+        emit("seeking");
+        command("seek", { position: time }, cancel).then(result => {
+          if (state.seekIntent === intent && result !== false) intent.ack = true;
+        });
+      }
     });
     define("duration", () => state.duration);
     define("paused", () => state.paused);
@@ -215,15 +262,34 @@
     define("textTracks", () => state.subs);
     define("volume", () => state.volume, value => { state.volume = Math.max(0, Math.min(1, Number(value) || 0)); command("volume", { volume: state.muted ? 0 : state.volume }); });
     define("muted", () => state.muted, value => { state.muted = !!value; command("volume", { volume: state.muted ? 0 : state.volume }); });
-    define("playbackRate", () => state.rate, value => { state.rate = Number(value) || 1; command("speed", { speed: state.rate }); });
+    define("playbackRate", () => state.rate, value => {
+      const rate = Number(value);
+      if (!Number.isFinite(rate) || rate < 0.25 || rate > 4 || rate === state.rate) return;
+      state.rate = rate;
+      command("speed", { speed: rate });
+      emit("ratechange");
+    });
     el.canPlayType = () => "maybe";
     el.speed = value => { el.playbackRate = value; };
-    el.play = () => { state.paused = false; return command("play"); };
-    el.pause = () => { state.paused = true; return command("pause"); };
+    function setPaused(paused) {
+      if (state.paused === paused && state.started) return Promise.resolve();
+      const changed = state.paused !== paused;
+      state.paused = paused;
+      const intent = { value: paused };
+      state.pauseIntent = intent;
+      if (paused) state.playing = false;
+      if (changed) emit(paused ? "pause" : "play");
+      return command(paused ? "pause" : "play", {}, () => {
+        if (state.pauseIntent === intent) state.pauseIntent = null;
+      });
+    }
+    el.play = () => setPaused(false);
+    el.pause = () => setPaused(true);
     el.load = () => {
       if (state.destroyed || state.started || !state.src) return;
       enter();
-      state.started = true; state.paused = false;
+      state.started = true;
+      state.paused = state.pauseIntent?.value ?? false;
       emit("waiting");
       try {
         const request = root.LampaCompatInitializer.requestFromLampa({ ...playback, url: state.src });
@@ -231,10 +297,10 @@
         const tl = playback.timeline;
         if (state.seek !== null) request.startTime = state.seek;
         else if (policy === "again" || tl?.waiting_for_user || tl?.stop_recording || tl?.continued_bloc || (policy === "ask" && Number(tl?.percent) > 0) || Number(tl?.percent) >= 90) request.startTime = 0;
-        Object.assign(request, { volume: state.volume, muted: state.muted, rate: state.rate, autoplay: true, fullscreen: false });
+        Object.assign(request, { volume: state.volume, muted: state.muted, rate: state.rate, autoplay: !state.paused, fullscreen: false });
         state.launch = backend.play(request, { onSession(id) {
           state.session = id;
-          if (state.destroyed) backend.command("stop", {}).catch(() => {});
+          if (state.destroyed && !active) backend.command("stop", {}).catch(() => {});
         } }).catch(fail);
       } catch (error) { fail(error); }
     };
@@ -242,6 +308,7 @@
       if (state.destroyed) return;
       state.destroyed = true;
       clearTimeout(state.pendingSubOff);
+      if (state.seekIntent) clearTimeout(state.seekIntent.timer);
       subscriptions.forEach(unsubscribe => unsubscribe());
       if (active === el) { active = null; leave(); if (state.started) backend.command("stop", {}).catch(() => {}); }
     };

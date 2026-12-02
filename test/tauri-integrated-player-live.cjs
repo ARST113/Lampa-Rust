@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
 const { spawn, execFileSync } = require("node:child_process");
-const { listen, until, nativeWindows, connect, sleep } = require("./tauri-torrent-stream-live.cjs");
+const { listen, until, nativeWindows, connect, sleep, login } = require("./tauri-torrent-stream-live.cjs");
 const exe = process.env.LAMPA_WINDOWS_EXE;
 const media = process.env.LAMPA_DTS_QA || path.resolve(__dirname, "../../.tmp/dts-51-qa.mkv");
 const scratch = path.resolve(__dirname, "../../.tmp/tauri-integrated-player-" + Date.now());
@@ -82,6 +82,7 @@ async function main() {
     // Lampa does in its welcome screen; no settings from the user's profile.
     await until(()=>client.evaluate(`location.protocol.startsWith('http') && location.hostname!=='tauri.localhost' && !!document.body && !!window.Lampa && typeof localStorage.getItem('language')!=='undefined'`),"Lampa document storage",30000);
     await client.evaluate(`if (!localStorage.getItem('language')) { localStorage.setItem('language','ru'); localStorage.setItem('tmdb_lang','ru'); setTimeout(()=>location.reload(),50); } true`);
+    await login(client);
     await until(()=>client.evaluate(`window.appready===true && !!window.Lampa?.PlayerVideo?.verifyTube && !!Lampa.PlayerVideo.verifyTube(${JSON.stringify(stream)}) && !!Lampa.Player?.render?.()?.length`),"Real Lampa registered the MPV tube",60000);
     const initial=await client.evaluate(`({tube:Lampa.PlayerVideo.verifyTube(${JSON.stringify(stream)}).name,hasPanel:typeof Lampa.PlayerPanel.show==='function',opened:Lampa.Player.opened(),player:Lampa.Storage.get('player')})`);
     assert.equal(initial.tube,"mpv");

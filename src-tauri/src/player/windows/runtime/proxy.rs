@@ -1,16 +1,20 @@
 //! A short-lived, loopback-only HTTP transport for native URL sources.
 //!
 //! libmpv URL sources receive the original URL through this proxy so arbitrary
-//! request headers can be attached. It authenticates local callers with a random
-//! path token. Redirects are resolved internally; credentials are scoped to
-//! the current origin and never exposed to the local player.
+//! request headers can be attached. HLS and DASH manifests are rewritten so
+//! their segments, keys and nested playlists also travel through the proxy
+//! instead of bypassing it. It authenticates local callers with a random path
+//! token. Redirects are resolved internally; credentials are scoped to the
+//! current origin and never exposed to the local player.
 
 use super::super::protocol::{self, HttpHeaders};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 #[cfg(test)]
 use reqwest::header::CONTENT_LENGTH;
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL,
-    CONTENT_RANGE, CONTENT_TYPE, DATE, ETAG, EXPIRES, LAST_MODIFIED, LOCATION, RANGE, USER_AGENT,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_RANGE,
+    CONTENT_TYPE, COOKIE, DATE, ETAG, EXPIRES, LAST_MODIFIED, LOCATION, RANGE, USER_AGENT,
 };
 use reqwest::{redirect::Policy, Client, Method, StatusCode};
 use std::net::TcpListener as StdTcpListener;
@@ -28,10 +32,21 @@ use tokio::sync::{watch, Semaphore};
 use tokio::time::timeout;
 use url::Url;
 
-const MAX_CONNECTIONS: usize = 8;
+// A single HLS/DASH rendition can keep a playlist refresh, several segments and
+// a key request in flight at once, so the ceiling is well above one stream.
+const MAX_CONNECTIONS: usize = 32;
 const MAX_REQUEST_HEADERS: usize = 64;
 const MAX_REQUEST_HEADER_BYTES: usize = 32 * 1024;
 const MAX_REDIRECTS: usize = 10;
+// HLS/DASH manifests are rewritten in memory so every child request (segments,
+// keys, init sections, variant playlists) travels through this proxy and keeps
+// the caller's headers. A playlist is a few kilobytes; anything larger is
+// treated as opaque media and streamed untouched.
+const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_ABSOLUTE_TARGET_BYTES: usize = 8 * 1024;
+const ABSOLUTE_ROUTE: &str = "u";
+const SOURCE_ROUTE: &str = "media";
 const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 // TorrServer can need substantially more time to acquire initial pieces.
 const UPSTREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
@@ -80,7 +95,8 @@ impl HeaderProxy {
             })?
             .port();
         let token = random_token()?;
-        let url = format!("http://127.0.0.1:{port}/{token}/media");
+        let url = format!("http://127.0.0.1:{port}/{token}/{SOURCE_ROUTE}");
+        let base = format!("http://127.0.0.1:{port}/{token}");
         let host = format!("127.0.0.1:{port}");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -91,6 +107,7 @@ impl HeaderProxy {
             upstream,
             headers,
             token,
+            base,
             host,
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
         });
@@ -174,6 +191,9 @@ struct ProxyState {
     upstream: Url,
     headers: HeaderMap,
     token: String,
+    /// `http://127.0.0.1:<port>/<token>` — the prefix every rewritten manifest
+    /// URI is built from.
+    base: String,
     host: String,
     connections: Arc<Semaphore>,
 }
@@ -181,12 +201,54 @@ struct ProxyState {
 // reqwest's request builder decodes URL userinfo, removes it from the URL,
 // and creates Basic authorization. Resolve each hop ourselves so no custom
 // header (including arbitrary API keys) crosses an origin boundary.
+fn request_url(state: &ProxyState, target: &Target) -> Result<Url, RequestError> {
+    match target {
+        Target::Source => Ok(state.upstream.clone()),
+        Target::Relative(path) => {
+            let url = state
+                .upstream
+                .join(path)
+                .map_err(|_| RequestError::new(404, "Not Found"))?;
+            if url.origin() != state.upstream.origin() {
+                return Err(RequestError::new(404, "Not Found"));
+            }
+            Ok(url)
+        }
+        Target::Absolute(base, child) => {
+            let url = if child.is_empty() {
+                base.clone()
+            } else {
+                base.join(child)
+                    .map_err(|_| RequestError::new(404, "Not Found"))?
+            };
+            if !matches!(url.scheme(), "http" | "https")
+                || !allowed_remote(&state.upstream, base)
+                || !allowed_remote(&state.upstream, &url)
+            {
+                return Err(RequestError::new(404, "Not Found"));
+            }
+            Ok(url)
+        }
+    }
+}
+
+// Credentials stay on the origin the caller started with: a manifest may point
+// at a CDN, but it must not receive the session cookie or API key.
+fn scoped_headers(state: &ProxyState, url: &Url) -> HeaderMap {
+    let mut headers = state.headers.clone();
+    if url.origin() != state.upstream.origin() {
+        headers.remove(COOKIE);
+        headers.remove(AUTHORIZATION);
+    }
+    headers
+}
+
 async fn upstream_response(
     state: &ProxyState,
     local: &LocalRequest,
 ) -> Result<reqwest::Response, RequestError> {
-    let mut url = state.upstream.clone();
-    let mut headers = state.headers.clone();
+    let mut url = request_url(state, &local.target)?;
+    let mut headers = scoped_headers(state, &url);
     for hop in 0..=MAX_REDIRECTS {
         let explicit_auth = !url.username().is_empty() || url.password().is_some();
         if explicit_auth {
@@ -328,10 +390,24 @@ impl RequestError {
 }
 
 #[derive(Debug)]
+enum Target {
+    /// `/<token>/media` — the exact upstream URL passed at startup.
+    Source,
+    /// `/<token>/<path>` — a path reference resolved against the upstream URL,
+    /// exactly as a player would resolve it against the original media URL.
+    Relative(String),
+    /// `/<token>/u/<base64url>` — an absolute URI taken from a rewritten
+    /// manifest, or `/<token>/u/<base64url>/<path>` for its own relative
+    /// children (DASH `BaseURL` plus `SegmentTemplate`).
+    Absolute(Url, String),
+}
+
+#[derive(Debug)]
 struct LocalRequest {
     head: bool,
     range: Option<String>,
     if_range: Option<String>,
+    target: Target,
 }
 
 async fn handle_connection(
@@ -370,7 +446,53 @@ async fn handle_connection(
         }
     };
     let status = response.status();
+    let url = response.url().clone();
     tracing::debug!(status = status.as_u16(), "native media upstream response");
+    if !head_only && status.is_success() {
+        if let Some(kind) = manifest_kind(&response, &url) {
+            if let Some(length) = response.content_length() {
+                if length <= MAX_MANIFEST_BYTES as u64 {
+                    let headers = response.headers().clone();
+                    let mut response = response;
+                    let body = match timeout(
+                        MANIFEST_TIMEOUT,
+                        read_manifest_body(&mut response, MAX_MANIFEST_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(body)) => body,
+                        Ok(Err(error)) => {
+                            let _ = write_error(&mut socket, error.status, error.message, false)
+                                .await;
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            let error = RequestError::new(504, "Gateway Timeout");
+                            let _ = write_error(&mut socket, error.status, error.message, false)
+                                .await;
+                            return Err(error);
+                        }
+                    };
+                    if let Ok(text) = std::str::from_utf8(&body) {
+                        let rewritten = match kind {
+                            ManifestKind::Hls => rewrite_hls(text, &url, &state.base),
+                            ManifestKind::Dash => rewrite_dash(text, &url, &state.base),
+                        };
+                        let bytes = rewritten.into_bytes();
+                        let head =
+                            response_head(status, &headers, Some(bytes.len() as u64), false);
+                        write_all(&mut socket, head.as_bytes()).await?;
+                        write_all(&mut socket, &bytes).await?;
+                        return Ok(());
+                    }
+                    let head = response_head(status, &headers, Some(body.len() as u64), false);
+                    write_all(&mut socket, head.as_bytes()).await?;
+                    write_all(&mut socket, &body).await?;
+                    return Ok(());
+                }
+            }
+        }
+    }
     let bodyless = head_only
         || status == StatusCode::NO_CONTENT
         || status == StatusCode::NOT_MODIFIED
@@ -464,9 +586,7 @@ fn parse_request(text: &str, token: &str, host: &str) -> Result<LocalRequest, Re
     if !matches!(method, "GET" | "HEAD") {
         return Err(RequestError::new(405, "Method Not Allowed"));
     }
-    if target != format!("/{token}/media") {
-        return Err(RequestError::new(404, "Not Found"));
-    }
+    let target = parse_target(target, token)?;
     let mut range = None;
     let mut if_range = None;
     let mut hosts = 0usize;
@@ -523,7 +643,121 @@ fn parse_request(text: &str, token: &str, host: &str) -> Result<LocalRequest, Re
         head: method == "HEAD",
         range,
         if_range,
+        target,
     })
+}
+
+/// Split `/<token>/<route>[/...][?query]` into the upstream reference the
+/// request addresses. Only paths under the proxy token are reachable, so an
+/// unrelated local process cannot use the proxy as an open relay.
+fn parse_target(target: &str, token: &str) -> Result<Target, RequestError> {
+    let prefix = format!("/{token}/");
+    let rest = target
+        .strip_prefix(&prefix)
+        .ok_or_else(|| RequestError::new(404, "Not Found"))?;
+    let (path, query) = match rest.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (rest, None),
+    };
+    if path.is_empty()
+        || path.starts_with('/')
+        || path
+            .bytes()
+            .any(|byte| byte < 0x21 || byte == 0x7f || byte == b'\\')
+    {
+        return Err(RequestError::new(404, "Not Found"));
+    }
+    if path == SOURCE_ROUTE {
+        return Ok(Target::Source);
+    }
+    let route = match path.strip_prefix(ABSOLUTE_ROUTE) {
+        Some(rest) => rest.strip_prefix('/'),
+        None => None,
+    };
+    if let Some(rest) = route {
+        let (encoded, child) = match rest.split_once('/') {
+            Some((encoded, child)) => (encoded, child),
+            None => (rest, ""),
+        };
+        let url = decode_absolute(encoded)?;
+        if child.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+            return Err(RequestError::new(404, "Not Found"));
+        }
+        return Ok(Target::Absolute(url, child.to_string()));
+    }
+    let mut relative = path.to_string();
+    if let Some(query) = query {
+        relative.push('?');
+        relative.push_str(query);
+    }
+    Ok(Target::Relative(relative))
+}
+
+fn decode_absolute(encoded: &str) -> Result<Url, RequestError> {
+    if encoded.is_empty() {
+        return Err(RequestError::new(404, "Not Found"));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded.as_bytes())
+        .map_err(|_| RequestError::new(404, "Not Found"))?;
+    if bytes.len() > MAX_ABSOLUTE_TARGET_BYTES {
+        return Err(RequestError::new(404, "Not Found"));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| RequestError::new(404, "Not Found"))?;
+    let url = Url::parse(text).map_err(|_| RequestError::new(404, "Not Found"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(RequestError::new(404, "Not Found"));
+    }
+    Ok(url)
+}
+
+fn encode_absolute(url: &Url) -> String {
+    URL_SAFE_NO_PAD.encode(url.as_str().as_bytes())
+}
+
+/// A loopback or RFC1918 destination is only reachable when the media itself
+/// came from such a host, so a remote playlist cannot make the proxy fetch a
+/// local service with the caller's headers attached.
+fn is_private_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("localhost.localdomain")
+        || host.ends_with(".localhost")
+    {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(address) => match address {
+            std::net::IpAddr::V4(address) => {
+                address.is_loopback()
+                    || address.is_private()
+                    || address.is_link_local()
+                    || address.is_unspecified()
+                    || address.is_broadcast()
+            }
+            std::net::IpAddr::V6(address) => {
+                address.is_loopback()
+                    || address.is_unspecified()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+            }
+        },
+        Err(_) => false,
+    }
+}
+
+fn allowed_remote(upstream: &Url, target: &Url) -> bool {
+    let target_host = target.host_str().unwrap_or_default();
+    if is_private_host(target_host) {
+        return upstream
+            .host_str()
+            .is_some_and(|host| is_private_host(host));
+    }
+    true
 }
 
 fn response_head(
@@ -562,6 +796,202 @@ fn response_head(
     }
     head.push_str("Connection: close\r\n\r\n");
     head
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManifestKind {
+    Hls,
+    Dash,
+}
+
+/// Read a manifest body without trusting the declared length: a server that
+/// understates `Content-Length` must not be able to make the proxy buffer an
+/// unbounded body.
+async fn read_manifest_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, RequestError> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > limit {
+                    return Err(RequestError::new(502, "Bad Gateway"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(_) => return Err(RequestError::new(502, "Bad Gateway")),
+        }
+    }
+}
+
+fn manifest_kind(response: &reqwest::Response, url: &Url) -> Option<ManifestKind> {
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if content_type.contains("mpegurl") {
+        return Some(ManifestKind::Hls);
+    }
+    if content_type.contains("dash+xml") {
+        return Some(ManifestKind::Dash);
+    }
+    let path = url.path().to_ascii_lowercase();
+    if path.ends_with(".m3u8") {
+        return Some(ManifestKind::Hls);
+    }
+    if path.ends_with(".mpd") {
+        return Some(ManifestKind::Dash);
+    }
+    None
+}
+
+/// Rewrite one manifest URI so the player fetches it through this proxy. The
+/// URI is resolved against the manifest that declared it, because a relative
+/// reference there is relative to the playlist, not to the media source.
+fn resolve_manifest_uri(uri: &str, playlist: &Url) -> Option<Url> {
+    let uri = uri.trim();
+    if uri.is_empty() || uri.len() > MAX_ABSOLUTE_TARGET_BYTES {
+        return None;
+    }
+    let scheme = uri.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    if matches!(scheme.as_str(), "data" | "skd" | "file" | "blob" | "about") {
+        return None;
+    }
+    let resolved = playlist.join(uri).ok()?;
+    if !matches!(resolved.scheme(), "http" | "https")
+        || resolved.host_str().is_none()
+        || !resolved.username().is_empty()
+        || resolved.password().is_some()
+        || resolved.as_str().len() > MAX_ABSOLUTE_TARGET_BYTES
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn proxy_uri(uri: &str, playlist: &Url, base: &str) -> Option<String> {
+    let resolved = resolve_manifest_uri(uri, playlist)?;
+    Some(format!("{base}/{ABSOLUTE_ROUTE}/{}", encode_absolute(&resolved)))
+}
+
+fn proxy_base_uri(uri: &str, playlist: &Url, base: &str) -> Option<String> {
+    let mut resolved = if uri.trim().is_empty() {
+        playlist.clone()
+    } else {
+        resolve_manifest_uri(uri, playlist)?
+    };
+    if !resolved.path().ends_with('/') {
+        let path = format!("{}/", resolved.path());
+        resolved.set_path(&path);
+    }
+    // The literal trailing slash terminates the encoded route segment; the
+    // resolved base URL itself keeps its own trailing slash.
+    Some(format!(
+        "{base}/{ABSOLUTE_ROUTE}/{}/",
+        encode_absolute(&resolved)
+    ))
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(content) = line.strip_suffix("\r\n") {
+        (content, "\r\n")
+    } else if let Some(content) = line.strip_suffix('\n') {
+        (content, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+/// Rewrite an HLS playlist: every URI line and every `URI="..."` attribute of a
+/// tag (keys, init sections, variant playlists, parts, hints) becomes a proxy
+/// URL, so headers survive both on the manifest and on its children.
+pub(crate) fn rewrite_hls(text: &str, playlist: &Url, base: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 3);
+    for line in text.split_inclusive('\n') {
+        let (content, ending) = split_line_ending(line);
+        if content.trim().is_empty() {
+            out.push_str(content);
+        } else if content.starts_with('#') {
+            out.push_str(&rewrite_uri_attributes(content, playlist, base));
+        } else {
+            match proxy_uri(content, playlist, base) {
+                Some(uri) => out.push_str(&uri),
+                None => out.push_str(content),
+            }
+        }
+        out.push_str(ending);
+    }
+    out
+}
+
+fn rewrite_uri_attributes(line: &str, playlist: &Url, base: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        let Some(start) = rest.find("URI=\"") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..start + 5]);
+        let after = &rest[start + 5..];
+        let Some(end) = after.find('"') else {
+            out.push_str(after);
+            break;
+        };
+        match proxy_uri(&after[..end], playlist, base) {
+            Some(uri) => out.push_str(&uri),
+            None => out.push_str(&after[..end]),
+        }
+        out.push('"');
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// Rewrite DASH `<BaseURL>` elements so `SegmentTemplate`/`SegmentList`
+/// references resolve through the proxy. When the manifest declares none, one
+/// is inserted at MPD level, anchored on the manifest's final URL.
+pub(crate) fn rewrite_dash(text: &str, mpd: &Url, base: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 128);
+    let mut rest = text;
+    let mut replaced = false;
+    while let Some(start) = rest.find("<BaseURL") {
+        let Some(open_end) = rest[start..].find('>') else {
+            break;
+        };
+        let open_end = start + open_end + 1;
+        let Some(close) = rest[open_end..].find("</BaseURL>") else {
+            break;
+        };
+        let close = open_end + close;
+        out.push_str(&rest[..open_end]);
+        let inner = &rest[open_end..close];
+        match proxy_base_uri(inner, mpd, base) {
+            Some(uri) => {
+                out.push_str(&uri);
+                replaced = true;
+            }
+            None => out.push_str(inner),
+        }
+        out.push_str("</BaseURL>");
+        rest = &rest[close + 10..];
+    }
+    out.push_str(rest);
+    if !replaced {
+        if let Some(anchor) = out.find("<MPD") {
+            if let Some(offset) = out[anchor..].find('>') {
+                let at = anchor + offset + 1;
+                if let Some(uri) = proxy_base_uri("", mpd, base) {
+                    out.insert_str(at, &format!("<BaseURL>{uri}</BaseURL>"));
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn write_error(
@@ -658,6 +1088,10 @@ mod tests {
                 loop {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // An accept() on a non-blocking listener hands back a
+                            // non-blocking socket, which would turn the first read
+                            // of this fixture into a racy WouldBlock.
+                            stream.set_nonblocking(false).unwrap();
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(5)))
                                 .unwrap();
@@ -1013,5 +1447,160 @@ mod tests {
         drop(proxy);
         assert!(StdTcpStream::connect(address).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn hls_manifest_uris_are_rerouted_through_the_proxy() {
+        let playlist = Url::parse("https://cdn.test/hls/master.m3u8").unwrap();
+        let base = "http://127.0.0.1:7777/token";
+        let source = concat!(
+            "#EXTM3U\r\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=\"keys/key.bin\"\r\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=800000\r\n",
+            "720p/index.m3u8\r\n",
+            "https://other.test/live/abs.ts\r\n",
+            "#EXT-X-MAP:URI=\"init.mp4\"\r\n",
+        );
+        let rewritten = rewrite_hls(source, &playlist, base);
+        assert!(rewritten.contains("\r\n"), "line endings must survive");
+        let lines: Vec<&str> = rewritten.lines().collect();
+        assert_eq!(lines[0], "#EXTM3U");
+        assert!(lines[1].starts_with("#EXT-X-KEY:"));
+        assert!(lines[1].contains("URI=\"http://127.0.0.1:7777/token/u/"));
+        assert!(lines[3].starts_with("http://127.0.0.1:7777/token/u/"));
+        assert!(lines[4].starts_with("http://127.0.0.1:7777/token/u/"));
+        assert!(lines[5].contains("URI=\"http://127.0.0.1:7777/token/u/"));
+
+        let local_uri = |line: &str| -> Url {
+            let start = line.find("/u/").unwrap() + 3;
+            let end = line[start..]
+                .find(|c: char| c == '"' || c == '/')
+                .map(|offset| start + offset)
+                .unwrap_or(line.len());
+            decode_absolute(&line[start..end]).unwrap()
+        };
+        assert_eq!(
+            local_uri(lines[3]).as_str(),
+            "https://cdn.test/hls/720p/index.m3u8"
+        );
+        assert_eq!(
+            local_uri(lines[4]).as_str(),
+            "https://other.test/live/abs.ts"
+        );
+        assert_eq!(
+            local_uri(lines[1]).as_str(),
+            "https://cdn.test/hls/keys/key.bin"
+        );
+        assert_eq!(
+            local_uri(lines[5]).as_str(),
+            "https://cdn.test/hls/init.mp4"
+        );
+    }
+
+    #[test]
+    fn dash_base_url_is_rerouted_and_injected_when_absent() {
+        let mpd = Url::parse("https://cdn.test/dash/manifest.mpd").unwrap();
+        let base = "http://127.0.0.1:7777/token";
+        let with_base = rewrite_dash(
+            "<MPD><Period><BaseURL>video/</BaseURL></Period></MPD>",
+            &mpd,
+            base,
+        );
+        assert!(with_base.contains("http://127.0.0.1:7777/token/u/"));
+        assert!(with_base.contains("/</BaseURL>"), "{with_base}");
+        let without_base = rewrite_dash("<MPD><Period/></MPD>", &mpd, base);
+        assert!(
+            without_base.starts_with("<MPD><BaseURL>http://127.0.0.1:7777/token/u/"),
+            "{without_base}"
+        );
+    }
+
+    #[test]
+    fn routes_are_token_scoped_and_relative_paths_stay_on_the_upstream_origin() {
+        let token = "a".repeat(64);
+        assert!(matches!(
+            parse_target(&format!("/{token}/media"), &token).unwrap(),
+            Target::Source
+        ));
+        match parse_target(&format!("/{token}/seg.ts?x=1"), &token).unwrap() {
+            Target::Relative(path) => assert_eq!(path, "seg.ts?x=1"),
+            other => panic!("{other:?}"),
+        }
+        let absolute = Url::parse("https://cdn.test/a/b.ts").unwrap();
+        match parse_target(&format!("/{token}/u/{}", encode_absolute(&absolute)), &token).unwrap() {
+            Target::Absolute(url, child) => {
+                assert_eq!(url, absolute);
+                assert!(child.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_target(
+            &format!("/{token}/u/{}/seg1.m4s", encode_absolute(&absolute)),
+            &token,
+        )
+        .unwrap()
+        {
+            Target::Absolute(url, child) => {
+                assert_eq!(url, absolute);
+                assert_eq!(child, "seg1.m4s");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_target("/wrong/media", &token).is_err());
+        assert!(parse_target(&format!("/{token}//evil.test/x"), &token).is_err());
+        assert!(parse_target(&format!("/{token}/u/!!!!"), &token).is_err());
+        let upstream = Url::parse("https://public.test/a.m3u8").unwrap();
+        let local = Url::parse("http://127.0.0.1:8090/stream").unwrap();
+        assert!(!allowed_remote(&upstream, &local));
+        assert!(allowed_remote(&Url::parse("http://127.0.0.1:8090/a").unwrap(), &local));
+    }
+
+    #[tokio::test]
+    async fn hls_segments_reach_the_origin_with_headers_but_without_credentials() {
+        let (payload, payload_server, payload_requests) =
+            start_server("200 OK", "Content-Type: video/mp2t\r\n", b"TS", 1);
+        let playlist = format!("#EXTM3U\n#EXTINF:1.0,\n{payload}/live/seg1.ts\n").into_bytes();
+        let (origin, origin_server, origin_requests) = start_server(
+            "200 OK",
+            "Content-Type: application/vnd.apple.mpegurl\r\n",
+            Box::leak(playlist.into_boxed_slice()),
+            1,
+        );
+        let headers = HttpHeaders(vec![
+            HttpHeader {
+                name: "Referer".into(),
+                value: "https://player.test/".into(),
+            },
+            HttpHeader {
+                name: "Cookie".into(),
+                value: "session=private".into(),
+            },
+        ]);
+        let proxy = HeaderProxy::start(
+            Url::parse(&format!("{origin}/live/master.m3u8")).unwrap(),
+            &headers,
+        )
+        .unwrap();
+        let client = Client::builder().no_proxy().build().unwrap();
+        let playlist = client.get(proxy.url()).send().await.unwrap();
+        assert!(playlist.status().is_success());
+        let text = playlist.text().await.unwrap();
+        let segment = text
+            .lines()
+            .find(|line| line.starts_with("http://"))
+            .expect("segment URI is rewritten")
+            .to_string();
+        assert_eq!(origin_requests.recv_timeout(Duration::from_secs(5)).unwrap().contains("GET /live/master.m3u8"), true);
+
+        let segment = client.get(&segment).send().await.unwrap();
+        assert_eq!(segment.status(), StatusCode::OK);
+        assert_eq!(segment.bytes().await.unwrap().as_ref(), b"TS");
+        let request = payload_requests
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(has_header_line(&request, "Referer", "https://player.test/"));
+        assert!(!request.to_ascii_lowercase().contains("cookie:"));
+        origin_server.join().unwrap();
+        payload_server.join().unwrap();
     }
 }
