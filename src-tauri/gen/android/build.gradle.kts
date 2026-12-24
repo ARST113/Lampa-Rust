@@ -11,6 +11,16 @@ buildscript {
 
 allprojects {
     repositories {
+        // Only the pinned ARX coordinate may resolve from this local directory.
+        exclusiveContent {
+            forRepository {
+                flatDir {
+                    name = "arxPinnedBinaries"
+                    dirs(rootProject.file("../../../vendor/arx-player/app/libs"))
+                }
+            }
+            filter { includeGroup("local.arx.pinned") }
+        }
         google()
         mavenCentral()
     }

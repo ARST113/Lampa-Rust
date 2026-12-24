@@ -1,0 +1,985 @@
+diff --git a/java/com/brouken/player/App.java b/java/com/brouken/player/App.java
+--- a/java/com/brouken/player/App.java
++++ b/java/com/brouken/player/App.java
+@@ -1,6 +1,7 @@
+ package com.brouken.player;
+ 
+ import android.app.Application;
++import android.content.Context;
+ import android.os.SystemClock;
+ import android.preference.PreferenceManager;
+ 
+@@ -18,6 +19,8 @@
+ 
+ public class App extends Application {
+ 
++    private static boolean embeddedInitialized;
++
+     /**
+      * Process start, captured when this class is loaded — the first app code to run. Used by the error
+      * report's uptime line; a static beats Process.getStartElapsedRealtime() only in that it needs no
+@@ -25,13 +28,17 @@
+      */
+     static final long START_ELAPSED = SystemClock.elapsedRealtime();
+ 
+-    @Override
+-    public void onCreate() {
+-        super.onCreate();
++    /** Initializes player defaults without replacing the host Application or crash handler. */
++    public static synchronized void initializeEmbedded(final Context context) {
++        if (embeddedInitialized) {
++            return;
++        }
++        embeddedInitialized = true;
++        final Context appContext = context.getApplicationContext();
+         // Before any screen reads them: the settings screen is an entry point of its own, and a value
+         // left by a withdrawn option would otherwise sit there unnamed until something played.
+         Prefs.migrateWithdrawnValues(
+-                androidx.preference.PreferenceManager.getDefaultSharedPreferences(this));
++                androidx.preference.PreferenceManager.getDefaultSharedPreferences(appContext));
+         // Here rather than in PlayerActivity, because "System" appearance resolves to whatever default
+         // is in force and this is the only place guaranteed to have run. Prefs.isLight answers false on
+         // a television whatever the system says, and Prefs.getNightMode leaves "System" UNSPECIFIED so
+@@ -39,7 +46,7 @@
+         // so it can be the first activity in the process. Set in PlayerActivity, the default was not yet
+         // there: a television reporting a light or undefined night mode got the light Material base with
+         // the dark accent overlay on top - dark grounds lettered in near-black.
+-        if (Utils.isTvBox(this)) {
++        if (Utils.isTvBox(appContext)) {
+             AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES);
+         }
+         // The defaults the settings screen would otherwise write the first time somebody opens it -
+@@ -48,10 +55,16 @@
+         // (Prefs.snapshot): three dozen keys appearing at once while a film is paused behind it read as
+         // "a setting changed" and rebuilt the player - over a torrent server, a stream re-opened from
+         // zero for a screen that was opened and closed. false: existing choices are never overwritten.
+-        androidx.preference.PreferenceManager.setDefaultValues(this, R.xml.root_preferences, false);
++        androidx.preference.PreferenceManager.setDefaultValues(appContext, R.xml.root_preferences, false);
++        // Lets the skip-segment lookups honour the caching their sources ask for (see the method).
++        SegmentFinder.setCacheDir(appContext.getCacheDir());
++    }
++
++    @Override
++    public void onCreate() {
++        super.onCreate();
++        initializeEmbedded(this);
+         initSentry();
+-        // Lets the skip-segment lookups honour the caching their sources ask for (see the method).
+-        SegmentFinder.setCacheDir(getCacheDir());
+         // Installed after Sentry so it wraps (and chains to) Sentry's crash handler rather than
+         // replacing it: any uncaught crash lands on ErrorActivity, then Sentry still reports.
+         ErrorActivity.installCrashHandler(this);
+diff --git a/java/com/brouken/player/BrowserActivity.java b/java/com/brouken/player/BrowserActivity.java
+--- a/java/com/brouken/player/BrowserActivity.java
++++ b/java/com/brouken/player/BrowserActivity.java
+@@ -77,6 +77,8 @@
+ import com.google.android.material.appbar.MaterialToolbar;
+ import com.google.android.material.navigation.NavigationBarView;
+ 
++import org.lampa.player.PlayerActivity;
++
+ import java.io.File;
+ import java.text.SimpleDateFormat;
+ import java.util.ArrayList;
+diff --git a/java/com/brouken/player/MediaFiles.java b/java/com/brouken/player/MediaFiles.java
+--- a/java/com/brouken/player/MediaFiles.java
++++ b/java/com/brouken/player/MediaFiles.java
+@@ -123,7 +123,7 @@
+         }
+         list.putParcelableArray("items",items.toArray(new Bundle[0]));
+         return new Intent(Intent.ACTION_VIEW,Uri.parse(items.get(start).getString("uri")))
+-                .setClass(c,PlayerActivity.class).putExtra("playlist",list);
++                .setClass(c,org.lampa.player.PlayerActivity.class).putExtra("playlist",list);
+     }
+     static Intent open(Context context,File source) throws IOException {
+         ByteArrayOutputStream data=new ByteArrayOutputStream();
+@@ -140,7 +140,7 @@
+         boolean cue=source.getName().toLowerCase(Locale.ROOT).endsWith(".cue");
+         List<Track> tracks=parse(text,cue);
+         if(!cue && tracks.isEmpty() && text.contains("#EXT-X-"))
+-            return new Intent(Intent.ACTION_VIEW,Uri.fromFile(source)).setClass(context,PlayerActivity.class);
++            return new Intent(Intent.ACTION_VIEW,Uri.fromFile(source)).setClass(context,org.lampa.player.PlayerActivity.class);
+         List<Bundle> items=new ArrayList<>();
+         for(Track t:tracks) {
+             Uri uri=Uri.parse(t.path);
+diff --git a/java/com/brouken/player/Notice.java b/java/com/brouken/player/Notice.java
+--- a/java/com/brouken/player/Notice.java
++++ b/java/com/brouken/player/Notice.java
+@@ -16,6 +16,8 @@
+ 
+ import com.google.android.material.snackbar.Snackbar;
+ 
++import java.lang.ref.WeakReference;
++
+ /**
+  * The one passing notice this app has, everywhere it has one — and the same plate the player's own volume,
+  * brightness, seek and zoom readouts wear (see {@code exo_error_message} in {@code exo_player_view.xml}).
+@@ -80,6 +82,8 @@
+ 
+     /** The plate on screen now, if any, so a readout can take the line back from it. */
+     private static Snackbar current;
++    /** Identifies the owner without adding another strong path to its content view. */
++    private static WeakReference<Activity> currentActivity;
+ 
+     private Notice() {
+     }
+@@ -95,10 +99,26 @@
+ 
+     /** Takes the line back — called when the player has a readout to put there instead. */
+     static void dismiss() {
+-        if (current != null) {
+-            current.dismiss();
+-            current = null;
+-        }
++        final Snackbar bar = current;
++        current = null;
++        currentActivity = null;
++        if (bar != null) {
++            bar.dismiss();
++        }
++    }
++
++    /** Releases only this activity's notice, never a newer screen's replacement. */
++    static Snackbar dismiss(final Activity activity) {
++        if (activity == null || currentActivity == null || currentActivity.get() != activity) {
++            return null;
++        }
++        final Snackbar bar = current;
++        current = null;
++        currentActivity = null;
++        if (bar != null) {
++            bar.dismiss();
++        }
++        return bar;
+     }
+ 
+     public static void show(final Activity activity, final int textRes, final boolean longer,
+@@ -186,6 +206,17 @@
+         }
+ 
+         current = bar;
++        currentActivity = new WeakReference<>(activity);
++        bar.addCallback(new Snackbar.BaseCallback<Snackbar>() {
++            @Override
++            public void onDismissed(final Snackbar dismissed, final int event) {
++                // A replaced bar can finish its exit after its successor is already current.
++                if (current == dismissed) {
++                    current = null;
++                    currentActivity = null;
++                }
++            }
++        });
+         return bar;
+     }
+ 
+diff --git a/java/com/brouken/player/PlayerActivity.java b/java/com/brouken/player/PlayerActivity.java
+--- a/java/com/brouken/player/PlayerActivity.java
++++ b/java/com/brouken/player/PlayerActivity.java
+@@ -171,6 +171,8 @@
+ import androidx.media3.exoplayer.source.LoadEventInfo;
+ import androidx.media3.exoplayer.source.MediaLoadData;
+ import androidx.media3.exoplayer.text.TextOutput;
++import androidx.media3.exoplayer.text.TextRenderer;
++import androidx.media3.exoplayer.text.SubtitleDecoderFactory;
+ import androidx.media3.exoplayer.source.TrackGroupArray;
+ import androidx.media3.exoplayer.video.MediaCodecVideoDecoderException;
+ import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
+@@ -242,6 +244,40 @@
+ import java.util.concurrent.TimeUnit;
+ 
+ public class PlayerActivity extends Activity {
++
++    public interface LampaPlaybackListener extends Player.Listener {
++        void onPlayerCreated(ExoPlayer player);
++        void onPlayerReleased(ExoPlayer player);
++        void onLampaPlaybackError(PlaybackException error, boolean terminal);
++    }
++
++    public static final String EXTRA_LAMPA_GENERATION = "org.lampa.player.generation";
++    public static final String EXTRA_LAMPA_START_MS = "org.lampa.player.startTimeMs";
++    public static final String EXTRA_LAMPA_AUTOPLAY = "org.lampa.player.autoplay";
++    public static final String EXTRA_LAMPA_VOLUME = "org.lampa.player.volume";
++    public static final String EXTRA_LAMPA_SPEED = "org.lampa.player.speed";
++    public static final String EXTRA_LAMPA_REPEAT = "org.lampa.player.repeat";
++    public static final String EXTRA_LAMPA_RANGE = "org.lampa.player.range";
++    public static final String EXTRA_LAMPA_SUBTITLES_ENABLED = "org.lampa.player.subtitlesEnabled";
++    public static final String EXTRA_LAMPA_SUBTITLE_DEFAULT = "org.lampa.player.subtitleDefault";
++    public static final String EXTRA_LAMPA_SUBTITLE_MIMES = "org.lampa.player.subtitleMimes";
++    public static final String EXTRA_LAMPA_SUBTITLE_LANGUAGES = "org.lampa.player.subtitleLanguages";
++    public static final String EXTRA_LAMPA_SUBTITLE_OFFSET_IDS = "org.lampa.player.subtitleOffsetIds";
++    public static final String EXTRA_LAMPA_SUBTITLE_OFFSETS_MS = "org.lampa.player.subtitleOffsetsMs";
++
++    private LampaPlaybackListener lampaListener;
++    private ExoPlayer lampaListenerPlayer;
++    private boolean lampaSession;
++    private boolean lampaAutoplay = true;
++    private boolean lampaRepeat;
++    private boolean lampaSubtitlesEnabled = true;
++    private boolean lampaSpeedConfigured;
++    private float lampaSpeed = 1f;
++    private float lampaSpeedBaseline = 1f;
++    private long lampaStartPositionMs = C.TIME_UNSET;
++    private String lampaRangeHeader;
++    private Uri lampaDefaultSubtitle;
++    private final Map<String, Long> lampaSubtitleOffsetsUs = new HashMap<>();
+ 
+     private PlayerListener playerListener;
+     private BroadcastReceiver mReceiver;
+@@ -807,8 +843,8 @@
+      * page the viewer is standing on — and sends the answer here; the alternative was sending them to
+      * an empty player to be asked there, which is what "join opens a black screen" was.
+      */
+-    static final String EXTRA_JOIN_CODE = "join_code";
+-    static final String EXTRA_JOIN_PASSWORD = "join_password";
++    public static final String EXTRA_JOIN_CODE = "join_code";
++    public static final String EXTRA_JOIN_PASSWORD = "join_password";
+     private static final int REQUEST_SETTINGS = 100;
+     public static int CONTROLLER_TIMEOUT = 3500;
+     private PlaybackOptions playbackOptions;
+@@ -1690,6 +1726,10 @@
+         mPrefs = new Prefs(this);
+         systemVolume = mPrefs.systemVolume;
+         playerVolume = mPrefs.volume;
++        // Keep the persisted baseline separate from session-only speed changes,
++        // including when singleTask delivers another Lampa intent to this instance.
++        lampaSpeedBaseline = mPrefs.speed;
++        readLampaIntent(getIntent());
+         // Boost is session state kept in statics, so a launch must not inherit it from the last one
+         boostLevel = 0f;
+         boostWarned = false;
+@@ -1770,6 +1810,10 @@
+         playerView = findViewById(R.id.video_view);
+         audioScreen = new AudioScreen(this);
+         if (playerView.getOverlayFrameLayout()!=null) playerView.getOverlayFrameLayout().addView(audioScreen,-1,-1);
++        if (lampaSession) {
++            final View shutter = playerView.findViewById(androidx.media3.ui.R.id.exo_shutter);
++            if (shutter != null) shutter.setBackgroundColor(Color.TRANSPARENT);
++        }
+         arxAmbientLight = new ArxAmbientLight(this, playerView.getVideoSurfaceView());
+         createStartupSplash();
+         // Built with the view rather than with the player: it paints from a file and asks for the
+@@ -3309,6 +3353,14 @@
+     @Override
+     protected void onDestroy() {
+         if (audioScreen != null) audioScreen.close();
++        final Snackbar dismissedNotice = Notice.dismiss(this);
++        // The static error bar may belong to a newer player after a handover.
++        if (snackbar != null && snackbar.getView().getContext() == this) {
++            if (snackbar != dismissedNotice) {
++                snackbar.dismiss();
++            }
++            snackbar = null;
++        }
+         cancelNestedReportTimer();
+         if (arxAmbientLight != null) arxAmbientLight.stop();
+         if (!handedOver) {
+@@ -3640,7 +3692,7 @@
+             handleSubtitles(uri);
+         } else {
+             if (!nestedPlaylistSession && bundle != null) {
+-                apiAccess = bundle.containsKey(API_POSITION) || bundle.containsKey(API_RETURN_RESULT)
++                apiAccess = lampaSession || bundle.containsKey(API_POSITION) || bundle.containsKey(API_RETURN_RESULT)
+                         || bundle.containsKey(API_SUBS) || bundle.containsKey(API_SUBS_ENABLE)
+                         || bundle.containsKey(API_VIDEO_LIST) || bundle.containsKey(API_QUALITY_LEVELS);
+                 if (apiAccess) {
+@@ -3673,6 +3725,11 @@
+ 
+             if (uri != null) {
+                 mPrefs.updateMedia(this, uri, type);
++                if (lampaSession) {
++                    // updateMedia resets per-media speed to 1x. A Lampa launch
++                    // instead uses its explicit speed or the saved ARX baseline.
++                    mPrefs.speed = lampaSpeed;
++                }
+             }
+ 
+             if (!nestedPlaylistSession && bundle != null) {
+@@ -3684,6 +3741,8 @@
+ 
+                 Parcelable[] subs = bundle.getParcelableArray(API_SUBS);
+                 String[] subsName = bundle.getStringArray(API_SUBS_NAME);
++                String[] subsMime = bundle.getStringArray(EXTRA_LAMPA_SUBTITLE_MIMES);
++                String[] subsLanguage = bundle.getStringArray(EXTRA_LAMPA_SUBTITLE_LANGUAGES);
+                 if (subs != null && subs.length > 0) {
+                     for (int i = 0; i < subs.length; i++) {
+                         Uri sub = (Uri) subs[i];
+@@ -3691,7 +3750,13 @@
+                         if (subsName != null && subsName.length > i) {
+                             name = subsName[i];
+                         }
+-                        apiSubs.add(SubtitleUtils.buildSubtitle(this, sub, name, sub.equals(defaultSub)));
++                        final boolean selected = lampaSession
++                                ? sub.equals(lampaDefaultSubtitle)
++                                : sub.equals(defaultSub);
++                        apiSubs.add(SubtitleUtils.buildSubtitle(this, sub,
++                                subsMime != null && subsMime.length > i ? subsMime[i] : null,
++                                subsLanguage != null && subsLanguage.length > i ? subsLanguage[i] : null,
++                                name, selected));
+                     }
+                 }
+             }
+@@ -3716,7 +3781,9 @@
+                     nestedResumeMode="ask_open";
+             } else if (bundle != null) {
+                 intentReturnResult = bundle.getBoolean(API_RETURN_RESULT);
+-                if (bundle.containsKey(API_POSITION)) {
++                if (lampaSession && lampaStartPositionMs != C.TIME_UNSET) {
++                    mPrefs.updatePosition(lampaStartPositionMs);
++                } else if (bundle.containsKey(API_POSITION)) {
+                     mPrefs.updatePosition((long) bundle.getInt(API_POSITION));
+                 }
+             }
+@@ -3731,6 +3798,7 @@
+         super.onNewIntent(intent);
+ 
+         if (intent != null) {
++            readLampaIntent(intent);
+             final String action = intent.getAction();
+             final String type = intent.getType();
+             final Uri uri = intent.getData();
+@@ -3740,7 +3808,7 @@
+ 
+             if (handleRoomIntent(intent)) {
+                 // An invite link carries only a room code; what to play arrives over its channel.
+-            } else if (Intent.ACTION_VIEW.equals(action)
++            } else if ((Intent.ACTION_VIEW.equals(action) || lampaSession)
+                     && (uri != null || intent.hasExtra(API_NESTED_PLAYLIST))) {
+                 // Keep getIntent() pointing at what is actually playing (used by the intent report).
+                 setIntent(intent);
+@@ -4243,6 +4311,7 @@
+             // over it, and a tap there expands the window instead of reaching our views.
+             hideSkipPill();
+             hideSwipeToUnlock();
++            hideStartupSplash(false);
+             setSpeedBoostIndicatorVisible(false);
+             updateRoomBadge();
+             updateOverlayClock();
+@@ -12849,6 +12918,12 @@
+                     // Not the guest's to honour: it would report this playback to a launcher on their
+                     // device that never asked for it.
+                     copy.remove(API_RETURN_RESULT);
++                    if (lampaSession) {
++                        copy.remove(API_THUMBNAIL);
++                    } else if (copy.get(API_THUMBNAIL) instanceof String) {
++                        copy.putString(API_THUMBNAIL, Utils.uriToReportString(
++                                Uri.parse((String) copy.get(API_THUMBNAIL))));
++                    }
+                     // Start them where the room actually is rather than where its host began — but
+                     // only refresh a position the launcher already sent. Adding the key to a session
+                     // that had none is what flips handleViewIntent into api mode, and a guest must
+@@ -12895,7 +12970,7 @@
+                     // handed straight to the other client's player and into the room list it publishes,
+                     // where it shows as a broken image.
+                     .put("poster", Utils.isSupportedNetworkUri(apiThumbnailUri)
+-                            ? apiThumbnailUri.toString() : "")
++                            ? Utils.uriToReportString(apiThumbnailUri) : "")
+                     .put("tmdb", tmdb)
+                     .put("source", "tmdb")
+                     .put("type", apiSeason > 0 ? "tv" : "movie");
+@@ -13725,6 +13800,176 @@
+         }
+     }
+ 
++    /** The one player owned by this Activity; the JNI layer only observes and controls it. */
++    public ExoPlayer getCurrentPlayer() {
++        return player;
++    }
++
++    public void setLampaListener(final LampaPlaybackListener listener) {
++        if (lampaListener == listener && lampaListenerPlayer == player) {
++            return;
++        }
++        if (lampaListenerPlayer != null) {
++            if (lampaListener != null) {
++                lampaListenerPlayer.removeListener(lampaListener);
++                lampaListener.onPlayerReleased(lampaListenerPlayer);
++            }
++            lampaListenerPlayer = null;
++        }
++        lampaListener = listener;
++        attachLampaPlayerListener();
++    }
++
++    private void attachLampaPlayerListener() {
++        if (lampaListener != null && player != null && lampaListenerPlayer != player) {
++            player.addListener(lampaListener);
++            lampaListenerPlayer = player;
++            lampaListener.onPlayerCreated(player);
++        }
++    }
++
++    private void detachLampaPlayerListener(final ExoPlayer releasedPlayer) {
++        if (lampaListenerPlayer != releasedPlayer) {
++            return;
++        }
++        if (lampaListener != null) {
++            releasedPlayer.removeListener(lampaListener);
++            lampaListener.onPlayerReleased(releasedPlayer);
++        }
++        lampaListenerPlayer = null;
++    }
++
++    private void notifyLampaPlaybackError(final PlaybackException error, final boolean terminal) {
++        if (lampaListener != null) {
++            lampaListener.onLampaPlaybackError(error, terminal);
++        }
++    }
++
++    public boolean isLampaSession() {
++        return lampaSession;
++    }
++
++    public boolean areLampaSubtitlesEnabled() {
++        return lampaSubtitlesEnabled;
++    }
++
++    public Uri getLampaDefaultSubtitle() {
++        return lampaDefaultSubtitle;
++    }
++
++    public String getLampaRangeHeader() {
++        return lampaRangeHeader;
++    }
++
++    public void setLampaVolume(final float volume) {
++        systemVolume = false;
++        playerVolume = Math.max(0f, Math.min(100f, volume * 100f));
++        applyVolumeMode();
++    }
++
++    public void setLampaSpeed(final float speed) {
++        lampaSpeedConfigured = true;
++        lampaSpeed = speed;
++        mPrefs.speed = speed;
++        requestSpeed(speed);
++    }
++
++    public void setLampaAutoplay(final boolean autoplay) {
++        lampaAutoplay = autoplay;
++    }
++
++    public void setLampaFullscreen(final boolean enabled) {
++        if (enabled) {
++            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
++            getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
++            Utils.toggleSystemUi(this, (CustomPlayerView) playerView, false);
++        } else {
++            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
++            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
++            Utils.toggleSystemUi(this, (CustomPlayerView) playerView, true);
++        }
++    }
++
++    /** Rebuilds the same reference player with replacement external subtitles. */
++    public void replaceLampaSubtitles(final List<MediaItem.SubtitleConfiguration> subtitles,
++                                      final Map<String, Long> offsetsUs,
++                                      final boolean enabled,
++                                      final Uri defaultSubtitle) {
++        final long position = player == null ? mPrefs.getPosition() : player.getCurrentPosition();
++        final boolean resume = player != null && player.getPlayWhenReady();
++        apiAccess = true;
++        mPrefs.setPersistent(false);
++        apiSubs.clear();
++        apiSubs.addAll(subtitles);
++        lampaSubtitlesEnabled = enabled;
++        lampaDefaultSubtitle = defaultSubtitle;
++        lampaAutoplay = resume;
++        lampaSubtitleOffsetsUs.clear();
++        if (offsetsUs != null) {
++            lampaSubtitleOffsetsUs.putAll(offsetsUs);
++        }
++        mPrefs.updatePosition(position);
++        sourceSwitchKeepPaused = !resume;
++        restorePlayState = false;
++        releasePlayer(false);
++        initializePlayer();
++    }
++
++    private void readLampaIntent(final Intent intent) {
++        final boolean wasApiSession = apiAccess || lampaSession;
++        lampaSession = isLampaSession() || (intent != null && intent.hasExtra(EXTRA_LAMPA_GENERATION));
++        lampaAutoplay = true;
++        lampaRepeat = false;
++        lampaSubtitlesEnabled = true;
++        lampaSpeedConfigured = false;
++        lampaSpeed = lampaSpeedBaseline;
++        lampaStartPositionMs = C.TIME_UNSET;
++        lampaRangeHeader = null;
++        lampaDefaultSubtitle = null;
++        lampaSubtitleOffsetsUs.clear();
++        if (!lampaSession || intent == null) {
++            if (wasApiSession) {
++                // Leaving an API session for ordinary ARX UI must not carry its runtime level into a save.
++                systemVolume = mPrefs.systemVolume;
++                playerVolume = mPrefs.volume;
++                applyVolumeMode();
++            }
++            return;
++        }
++        // Every Lampa intent starts from the saved ARX volume, not the previous intent's runtime level.
++        // An explicit Lampa volume below is then a session-only override.
++        systemVolume = mPrefs.systemVolume;
++        playerVolume = mPrefs.volume;
++        final Bundle extras = intent.getExtras();
++        if (extras == null) {
++            return;
++        }
++        lampaAutoplay = extras.getBoolean(EXTRA_LAMPA_AUTOPLAY, true);
++        lampaRepeat = extras.getBoolean(EXTRA_LAMPA_REPEAT, false);
++        lampaSubtitlesEnabled = extras.getBoolean(EXTRA_LAMPA_SUBTITLES_ENABLED, true);
++        lampaSpeedConfigured = extras.containsKey(EXTRA_LAMPA_SPEED);
++        lampaSpeed = extras.getFloat(EXTRA_LAMPA_SPEED, lampaSpeedBaseline);
++        lampaStartPositionMs = extras.getLong(EXTRA_LAMPA_START_MS, C.TIME_UNSET);
++        lampaRangeHeader = extras.getString(EXTRA_LAMPA_RANGE);
++        final String defaultSubtitle = extras.getString(EXTRA_LAMPA_SUBTITLE_DEFAULT);
++        lampaDefaultSubtitle = defaultSubtitle == null ? null : Uri.parse(defaultSubtitle);
++        final String[] offsetIds = extras.getStringArray(EXTRA_LAMPA_SUBTITLE_OFFSET_IDS);
++        final long[] offsetMs = extras.getLongArray(EXTRA_LAMPA_SUBTITLE_OFFSETS_MS);
++        if (offsetIds != null && offsetMs != null) {
++            for (int i = 0; i < Math.min(offsetIds.length, offsetMs.length); i++) {
++                lampaSubtitleOffsetsUs.put(offsetIds[i], offsetMs[i] * 1000L);
++            }
++        }
++        if (extras.containsKey(EXTRA_LAMPA_VOLUME)) {
++            systemVolume = false;
++            playerVolume = Math.max(0f, Math.min(100f, extras.getFloat(EXTRA_LAMPA_VOLUME, 1f) * 100f));
++        }
++        if (lampaSpeedConfigured) {
++            mPrefs.speed = lampaSpeed;
++        }
++        applyVolumeMode();
++    }
++
+     public void initializePlayer() {
+         pictureAppliedHash = Integer.MIN_VALUE;
+         // Before anything asks where this file was left: another screen may have written that since
+@@ -13858,6 +14103,7 @@
+         // surface over the new clip.
+         errorToShow = null;
+         if (player != null) {
++            detachLampaPlayerListener(player);
+             player.removeListener(playerListener);
+             // Renderer decoder-init events reach the collector via a post from the playback thread, so one
+             // enqueued during teardown would write the old player's decoder name onto the next session.
+@@ -13887,6 +14133,7 @@
+         // This used to depend on the system captioning toggle, which is no longer read anywhere.
+         trackSelector.setParameters(trackSelector.buildUponParameters()
+                 .setIgnoredTextSelectionFlags(C.SELECTION_FLAG_DEFAULT)
++                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, lampaSession && !lampaSubtitlesEnabled)
+         );
+         applyPreferredTextLanguages();
+         applyNestedInitialTextLanguages();
+@@ -14241,7 +14488,12 @@
+                 offset.setTimeline(subtitleTimeline);
+                 subtitleOffset = offset;
+                 final int first = out.size();
+-                super.buildTextRenderers(context, offset, outputLooper, extensionRendererMode, out);
++                if (lampaSubtitleOffsetsUs.isEmpty()) {
++                    super.buildTextRenderers(context, offset, outputLooper, extensionRendererMode, out);
++                } else {
++                    out.add(new TextRenderer(offset, outputLooper,
++                            new org.lampa.player.LampaSubtitleDecoderFactory(lampaSubtitleOffsetsUs)));
++                }
+                 for (int i = first; i < out.size(); i++) {
+                     out.set(i, secondaryTextTrack.forPrimary(offset.wrap(out.get(i))));
+                 }
+@@ -14367,14 +14619,17 @@
+                     }
+                     if ("User-Agent".equalsIgnoreCase(name)) {
+                         userAgent = value;
+-                    } else {
++                    } else if (!"Range".equalsIgnoreCase(name)) {
++                        // Range is applied per open below; OkHttp addHeader would otherwise
++                        // append it to the real seek range.
+                         headers.put(name, value);
+                     }
+                 }
+             }
+ 
+             String userInfo = mPrefs.mediaUri.getUserInfo();
+-            if (userInfo != null && userInfo.length() > 0 && userInfo.contains(":")) {
++            if (userInfo != null && userInfo.length() > 0 && userInfo.contains(":")
++                    && headers.keySet().stream().noneMatch("Authorization"::equalsIgnoreCase)) {
+                 headers.put("Authorization", "Basic " + Base64.encodeToString(userInfo.getBytes(), Base64.NO_WRAP));
+             }
+ 
+@@ -14425,7 +14680,8 @@
+                             dataSpec -> dataSpec.position == 0 && dataSpec.length == C.LENGTH_UNSET
+                                     && !dataSpec.isFlagSet(androidx.media3.datasource.DataSpec.FLAG_ALLOW_GZIP)
+                                     ? dataSpec.withAdditionalHeaders(
+-                                            Collections.singletonMap("Range", "bytes=0-"))
++                                            Collections.singletonMap("Range",
++                                                    lampaRangeHeader == null ? "bytes=0-" : lampaRangeHeader))
+                                     : dataSpec);
+             // The container head and the Cues come off disk on every play after the first, so a
+             // re-prepare asks the network for one range instead of four — see MediaCache.
+@@ -14581,6 +14837,13 @@
+         player = playerBuilder.build();
+         playbackOptions.prepare(player);
+ 
++        if (lampaSession) {
++            player.setRepeatMode(lampaRepeat ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
++            if (lampaSpeedConfigured) {
++                requestSpeed(lampaSpeed);
++            }
++        }
++
+         if (!mPrefs.allowSystemFrameRate) {
+             // Stop ExoPlayer from voting Surface.setFrameRate() on start/pause/seek. On many TV
+             // panels a refresh-rate switch (even a "seamless" one) re-syncs the panel and flickers.
+@@ -14737,6 +15000,9 @@
+                     && !askForInitialNestedResume && !askLocal) {
+                 play = true;
+             }
++            if (lampaSession && !lampaAutoplay) {
++                play = false;
++            }
+             pauseAfterScreenRestart = false;
+ 
+             updateTopInfo();
+@@ -14803,6 +15069,7 @@
+ 
+         player.addListener(playerListener);
+         player.addAnalyticsListener(playbackInfoListener);
++        attachLampaPlayerListener();
+         // The item set above made its transition before the listener was there to trace it.
+         final Uri startUri = currentMediaUri();
+         if (startUri != null) {
+@@ -15062,8 +15329,11 @@
+     }
+ 
+     private void savePlayer() {
+-        // Outside the player guard: the error screen keeps the volume gestures alive without a player.
+-        mPrefs.updateVolume(Math.round(playerVolume));
++        // Outside the player guard: the error screen keeps ordinary ARX volume gestures alive without a
++        // player. API/Lampa volume is session state, though; Prefs.updateVolume() ignores persistentMode.
++        if (!apiAccess && !lampaSession) {
++            mPrefs.updateVolume(Math.round(playerVolume));
++        }
+         if (player != null) {
+             mPrefs.updateBrightness(Math.round(mBrightnessControl.percent));
+ 
+@@ -15440,6 +15710,7 @@
+             if (player.isPlaying() && restorePlayStateAllowed) {
+                 restorePlayState = true;
+             }
++            detachLampaPlayerListener(player);
+             player.removeListener(playerListener);
+             // Renderer decoder-init events reach the collector via a post from the playback thread, so one
+             // enqueued during teardown would write the old player's decoder name onto the next session.
+@@ -15593,6 +15864,7 @@
+             frameRendered = true;
+             // The first actual video frame wins, not STATE_READY: video can be READY
+             // while the renderer is still waiting to paint its output surface.
++            sealLampaPlaybackSurface();
+             hideStartupSplash(true);
+         }
+ 
+@@ -16063,6 +16335,7 @@
+                 applyArxPicture();
+                 // Audio-only items do not produce onRenderedFirstFrame().
+                 if (player.getVideoFormat() == null) {
++                    sealLampaPlaybackSurface();
+                     hideStartupSplash(true);
+                 }
+                 frameRendered = true;
+@@ -16214,7 +16487,7 @@
+             // stop — this is an unsupported upstream flow, not an app bug, so it is not reported to Sentry.
+             if (isResolverNotReadyForCurrentItem()) {
+                 resolverNotReadyUri = null;
+-                stopWithMessage(getString(R.string.error_stream_not_ready), null);
++                stopWithMessage(getString(R.string.error_stream_not_ready), null, error);
+                 return;
+             }
+             // An extensionless streaming URL (e.g. a resolver that returns HLS) gets guessed as a
+@@ -16222,6 +16495,7 @@
+             // real response revealed before treating the source error as fatal.
+             if (error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                     && recoverFromContainerError()) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // Media3 reports two unrelated failures as ERROR_CODE_TIMEOUT, and only one of them is a
+@@ -16270,9 +16544,11 @@
+                     if (beyondDevice != null) {
+                         if (recoverByLoweringQuality()) {
+                             reportStall(error, stuck, "quality-lowered");
++                            notifyLampaPlaybackError(error, false);
+                             return;
+                         }
+                         reportStall(error, stuck, null);
++                        notifyLampaPlaybackError(error, true);
+                         showErrorScreen(errorSummary(error),
+                                 "Stall class: " + stallClass(stuck) + "\n\n" + errorReport(error),
+                                 beyondDevice);
+@@ -16281,9 +16557,11 @@
+                     }
+                     if (recoverByForcingHevcForDolbyVision(error,
+                             player != null ? player.getVideoFormat() : null)) {
++                        notifyLampaPlaybackError(error, false);
+                         return;
+                     }
+                     if (recoverByDisablingTunneling()) {
++                        notifyLampaPlaybackError(error, false);
+                         return;
+                     }
+                     // Rejoining a broadcast is cheap and undoes itself, so it goes before revoking a mime,
+@@ -16292,6 +16570,7 @@
+                     // good. A device that really cannot bitstream still gets cured — by the same rung on
+                     // any non-live item, or by the AudioTrack failure below.
+                     if (recoverLiveStall(error, stuck)) {
++                        notifyLampaPlaybackError(error, false);
+                         return;
+                     }
+                     // Passthrough audio that opened but never drained. Blame whichever mime was playing,
+@@ -16304,6 +16583,7 @@
+                             && recoverByRevokingAudioMime(
+                                     stalledAudioFormat != null ? stalledAudioFormat.sampleMimeType : null,
+                                     false)) {
++                        notifyLampaPlaybackError(error, false);
+                         return;
+                     }
+                 }
+@@ -16313,9 +16593,10 @@
+                 // so support does not have to go to the crash reporter for it.
+                 if (player != null && player.isCurrentMediaItemLive()) {
+                     reportOutcome("live-interrupted", error);
+-                    stopWithMessage(getString(R.string.error_stream_interrupted), errorReport(error));
++                    stopWithMessage(getString(R.string.error_stream_interrupted), errorReport(error), error);
+                     return;
+                 }
++                notifyLampaPlaybackError(error, true);
+                 showErrorScreen(errorSummary(error),
+                         "Stall class: " + stallClass(stuck) + "\n\n" + errorReport(error));
+                 releasePlayer(false);
+@@ -16336,6 +16617,7 @@
+                     || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)
+                     && recoverByRevokingAudioMime(audioFailureMime(error),
+                             error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED)) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // The audio decoder failed while decoding rather than while opening: nothing below can help
+@@ -16343,6 +16625,7 @@
+             // dead video decoder), so hand the track to ffmpeg before they spend their budget on it.
+             if (error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+                     && recoverByDecodingAudioWithFfmpeg(error)) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // The decoder never opened for a format software decoding was never going to carry — 4K on
+@@ -16352,6 +16635,7 @@
+                     && error instanceof ExoPlaybackException
+                     && softwareVideoMessage(((ExoPlaybackException) error).rendererFormat) != null
+                     && recoverByLoweringQuality()) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // On a TV box the window goes first, not last. Every re-read and rebuild below hands the codec
+@@ -16361,10 +16645,12 @@
+             // still keeps a box whose decoder really is gone from starting itself over for ever.
+             rememberResourceRefusal(error);
+             if (isDecoderFailure(error) && recoverByRestartingTheScreen(error)) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             if ((isDecoderFailure(error) || isUnexpectedPlaybackError(error))
+                     && recoverFromDecoderFailure()) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // Those re-reads handed the same stream back to the same decoder: for a failure that happens
+@@ -16376,11 +16662,13 @@
+                     && error instanceof ExoPlaybackException
+                     && recoverByForcingHevcForDolbyVision(error,
+                             ((ExoPlaybackException) error).rendererFormat)) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             if (error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+                     && error instanceof ExoPlaybackException
+                     && recoverHevcSoftwareDecoder(((ExoPlaybackException) error).rendererFormat)) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // The clip can no longer be opened: a foreign app's one-off URI grant has expired (a video
+@@ -16397,6 +16685,9 @@
+                 reportOutcome("media-unavailable", error);
+                 heldAfterError = mPrefs.mediaUri;
+                 setEpisodeNavLoading(false);
++                if (player == null || player.getMediaItemCount() <= 1) {
++                    notifyLampaPlaybackError(error, true);
++                }
+                 showSnack(getString(unavailable), null);
+                 return;
+             }
+@@ -16404,6 +16695,7 @@
+             // treating it as a failure. Nothing is reported yet: if the retry succeeds this was a server
+             // hiccup, not an app problem.
+             if (recoverFromSourceError(error)) {
++                notifyLampaPlaybackError(error, false);
+                 return;
+             }
+             // The stream still won't read after that retry: the server or the file is the problem, not
+@@ -16426,12 +16718,13 @@
+                     setEpisodeNavLoading(false);
+                     return;
+                 }
+-                stopWithMessage(message, null);
++                stopWithMessage(message, null, error);
+                 return;
+             }
+             // Enrich via the per-capture ScopeCallback overload (not withScope) so the tags/extras land
+             // on exactly this event.
+             io.sentry.Sentry.captureException(error, scope -> enrichPlaybackScope(error, scope));
++            notifyLampaPlaybackError(error, true);
+             if (error instanceof ExoPlaybackException) {
+                 final ExoPlaybackException exoPlaybackException = (ExoPlaybackException) error;
+                 if (exoPlaybackException.type == ExoPlaybackException.TYPE_SOURCE) {
+@@ -18254,7 +18547,9 @@
+     // screen, and hand the controller a null player so its play/seek cannot poke a released instance.
+     // What stays usable is everything that never needed the player — the volume/brightness gestures, the
+     // gear (and the settings screen behind it) and the playlist, if there is one to step through.
+-    private void stopWithMessage(final String text, final String details) {
++    private void stopWithMessage(final String text, final String details,
++                                 final PlaybackException error) {
++        notifyLampaPlaybackError(error, true);
+         showSnack(text, details);
+         releasePlayer(false);
+         playerView.setPlayer(null);
+@@ -18738,19 +19033,29 @@
+             return builder.show();
+         }
+         clearReadout();
+-        snackbar = Notice.make(this, textPrimary, true, R.drawable.ic_info_24dp);
+-        if (snackbar == null) {
++        final Snackbar bar = Notice.make(this, textPrimary, true, R.drawable.ic_info_24dp);
++        snackbar = bar;
++        if (bar == null) {
+             return null;
+         }
++        bar.addCallback(new Snackbar.BaseCallback<Snackbar>() {
++            @Override
++            public void onDismissed(final Snackbar dismissed, final int event) {
++                // Timeout, swipe and replacement all release the activity through this static.
++                if (snackbar == dismissed) {
++                    snackbar = null;
++                }
++            }
++        });
+         if (textSecondary != null) {
+-            snackbar.setAction(R.string.error_details, v -> showErrorScreen(textSecondary, textSecondary));
++            bar.setAction(R.string.error_details, v -> showErrorScreen(textSecondary, textSecondary));
+             // Said here rather than left to the theme. Notice paints the plate and its text itself —
+             // but the action's colour travels through Material's own overlay (snackbarButtonStyle →
+             // colorOnContainer ← colorPrimaryInverse) and never arrived: measured #FF00FF on the built
+             // screen, which is no colour this app owns. One line ends the chase.
+-            snackbar.setActionTextColor(brandColor());
+-        }
+-        snackbar.show();
++            bar.setActionTextColor(brandColor());
++        }
++        bar.show();
+         return null;
+     }
+ 
+@@ -19233,7 +19538,7 @@
+      */
+     private void createStartupSplash() {
+         startupSplash = new FrameLayout(this);
+-        startupSplash.setBackgroundColor(Color.rgb(9, 10, 14));
++        startupSplash.setBackgroundColor(lampaSession ? Color.TRANSPARENT : Color.rgb(9, 10, 14));
+         startupSplash.setVisibility(View.GONE);
+         startupSplash.setClickable(false);
+         startupSplash.setFocusable(false);
+@@ -19249,7 +19554,8 @@
+ 
+         final View scrim = new View(this);
+         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+-                new int[]{0xB8000000, 0x98000000, 0xD9000000}));
++                lampaSession ? new int[]{0x33000000, 0x11000000, 0x55000000}
++                        : new int[]{0xB8000000, 0x98000000, 0xD9000000}));
+         startupSplash.addView(scrim, new FrameLayout.LayoutParams(
+                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+ 
+@@ -19337,7 +19643,7 @@
+         startupSplash.setVisibility(View.VISIBLE);
+         startupSplash.bringToFront();
+         startupTitle.setText(title == null ? "" : title.toString());
+-        startupTitle.setVisibility(View.VISIBLE);
++        startupTitle.setVisibility(lampaSession ? View.GONE : View.VISIBLE);
+         Glide.with(this).clear(startupArtwork);
+         Glide.with(this).clear(startupLogo);
+         startupArtwork.setImageDrawable(null);
+@@ -19347,7 +19653,7 @@
+         if (artwork != null) {
+             Glide.with(this).load(artwork).into(startupArtwork);
+         }
+-        if (logo != null) {
++        if (!lampaSession && logo != null) {
+             Glide.with(this).load(logo).listener(new RequestListener<Drawable>() {
+                 @Override
+                 public boolean onLoadFailed(GlideException e, Object model, Target<Drawable> target,
+@@ -19371,6 +19677,15 @@
+         }
+     }
+ 
++    private void sealLampaPlaybackSurface() {
++        if (lampaSession) {
++            // The window stays translucent for the artwork handoff, but its content must not
++            // reveal the underlying Lampa layer around black frames or video letterboxes.
++            coordinatorLayout.setBackgroundColor(Color.BLACK);
++            getWindow().getDecorView().setBackgroundColor(Color.BLACK);
++        }
++    }
++
+     private void hideStartupSplash(boolean animate) {
+         if (startupSplash == null || !startupSplashPending) {
+             return;
+@@ -19384,7 +19699,7 @@
+             Glide.with(this).clear(startupLogo);
+             return;
+         }
+-        startupSplash.animate().alpha(0f).setDuration(220L).withEndAction(() -> {
++        startupSplash.animate().alpha(0f).setDuration(lampaSession ? 120L : 220L).withEndAction(() -> {
+             if (!startupSplashPending) {
+                 startupSplash.setVisibility(View.GONE);
+                 startupSplash.setAlpha(1f);
+@@ -19688,7 +20003,10 @@
+      * stacking another, and it lands on the folder browsing was left in, which is remembered.
+      */
+     private void backToShell() {
+-        BrowserActivity.returnTo(this);
++        // Embedded playback returns to the host Activity/WebView, not the standalone browser.
++        if (!lampaSession) {
++            BrowserActivity.returnTo(this);
++        }
+         finish();
+     }
+ 
+diff --git a/java/com/brouken/player/TorrentSearchActivity.java b/java/com/brouken/player/TorrentSearchActivity.java
+--- a/java/com/brouken/player/TorrentSearchActivity.java
++++ b/java/com/brouken/player/TorrentSearchActivity.java
+@@ -215,7 +215,7 @@
+         });
+     }
+     private void play(DocumentFile file) {
+-        startActivity(new Intent(Intent.ACTION_VIEW,file.getUri()).setClass(this,PlayerActivity.class));
++        startActivity(new Intent(Intent.ACTION_VIEW,file.getUri()).setClass(this,org.lampa.player.PlayerActivity.class));
+     }
+     private void post(int id, Runnable action) {
+         runOnUiThread(()->{ if (generation==id && !isFinishing() && !isDestroyed()) action.run(); });
+diff --git a/java/com/brouken/player/Utils.java b/java/com/brouken/player/Utils.java
+--- a/java/com/brouken/player/Utils.java
++++ b/java/com/brouken/player/Utils.java
+@@ -1307,7 +1307,9 @@
+         final String scheme = uri.getScheme();
+         if (scheme == null)
+             return false;
+-        return scheme.startsWith("http") || scheme.equals("rtsp");
++        return scheme.startsWith("http")
++                || scheme.equalsIgnoreCase("rtsp")
++                || scheme.equalsIgnoreCase("rtsps");
+     }
+ 
+     // Matches the query/fragment of an http(s)/rtsp URL inside free text so it can be dropped.

@@ -3,18 +3,37 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// Only host-specific Java/Kotlin lives in src/main. The rest comes from the
+// exact gitlink, with the Lampa hooks applied in a generated source directory.
+def repoRoot = file('../..')
+def arxRoot = new File(repoRoot, 'vendor/arx-player')
+def pinnedLibs = new File(arxRoot, 'app/libs')
+def arxBuild = file('build/generated/embeddedArx')
+def prepareEmbeddedArx = tasks.register('prepareEmbeddedArx', Exec) {
+    inputs.file('source.lock.json')
+    inputs.files(fileTree('patches'))
+    inputs.file(new File(repoRoot, 'scripts/prepare-arx-source.cjs'))
+    inputs.files(fileTree(new File(arxRoot, 'app/src/main/java')),
+        fileTree(new File(arxRoot, 'app/src/main/res')), fileTree(new File(arxRoot, 'app/src/main/assets')),
+        fileTree(new File(arxRoot, 'doubletapplayerview/src/main/res')))
+    outputs.dir(arxBuild)
+    workingDir repoRoot
+    commandLine 'node', 'scripts/prepare-arx-source.cjs'
+}
+
 android {
     namespace 'com.brouken.player'
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 24
+        consumerProguardFiles 'consumer-rules.pro'
         targetSdk = 36
-        versionCode = 2004003
-        versionName = '2.4.4-arx1-lampa'
+        versionCode = 2022002
+        versionName = '2.22.2-lampa'
         buildConfigField 'String', 'APPLICATION_ID', '"com.brouken.player"'
-        buildConfigField 'String', 'VERSION_NAME', '"2.4.4-arx1-lampa"'
-        buildConfigField 'int', 'VERSION_CODE', '2004003'
+        buildConfigField 'String', 'VERSION_NAME', '"2.22.2-lampa"'
+        buildConfigField 'int', 'VERSION_CODE', '2022002'
         buildConfigField 'String', 'SENTRY_DSN', '""'
         buildConfigField 'boolean', 'ENABLE_CRASH_REPORTING', 'false'
         buildConfigField 'boolean', 'ENABLE_UPDATE', 'false'
@@ -25,6 +44,20 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_1_8
         targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    sourceSets {
+        main {
+            java.srcDir(new File(arxBuild, 'src/main/java'))
+            res.srcDir(new File(arxBuild, 'src/main/res'))
+            assets.srcDir(new File(arxBuild, 'src/main/assets'))
+            jniLibs.srcDir(new File(arxRoot, 'app/src/main/jniLibs'))
+        }
+        test.java.srcDir(new File(arxRoot, 'app/src/test/java'))
+        debug.jniLibs.srcDir('build/generated/arxIntelAudio')
+    }
+    testOptions {
+        unitTests.returnDefaultValues = true
     }
 
     buildFeatures {
@@ -82,7 +115,9 @@ dependencies {
     implementation 'androidx.coordinatorlayout:coordinatorlayout:1.3.0'
     implementation 'androidx.appcompat:appcompat:1.7.1'
     implementation 'androidx.preference:preference:1.2.1'
-    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.squareup.okhttp3:okhttp:5.5.0'
+    implementation 'commons-net:commons-net:3.11.1'
+    implementation 'com.github.mwiede:jsch:0.2.21'
     implementation 'com.sigpwned:chardet4j:78.1.0'
     implementation 'com.hierynomus:smbj:0.14.0'
     implementation('com.rapid7.client:dcerpc:0.12.0') {
@@ -91,6 +126,29 @@ dependencies {
     implementation 'com.github.bumptech.glide:glide:4.16.0'
     implementation 'com.google.zxing:core:3.5.4'
     implementation 'io.sentry:sentry-android:8.16.0'
-    implementation fileTree(dir: 'src/main/libs', include: ['lib-*.aar'])
+    // Named components (not embedded local-AAR file dependencies) allow AGP to
+    // assemble a library + consumer app without stripping classes or JNI libs.
+    ['lib-exoplayer-release', 'lib-ui-release', 'lib-decoder-av1-release',
+     'lib-decoder-iamf-release', 'lib-decoder-mpegh-release'].each { name ->
+        implementation "local.arx.pinned:${name}:2.22.2@aar"
+    }
+    // ARM uses the newer JNI + matching Java API, never the older AAR's duplicate ARM .so.
+    implementation files(new File(pinnedLibs, 'ffmpeg-api.jar'))
     testImplementation 'junit:junit:4.13.2'
+}
+
+def intelAudio = tasks.register('extractArxIntelAudio', Sync) {
+    from(zipTree(new File(pinnedLibs, 'lib-decoder-ffmpeg-release.aar'))) {
+        include 'jni/x86*/libffmpegJNI.so'
+        eachFile { entry -> entry.path = entry.path.substring('jni/'.length()) }
+        includeEmptyDirs = false
+    }
+    into layout.buildDirectory.dir('generated/arxIntelAudio')
+}
+tasks.named('preBuild').configure { dependsOn prepareEmbeddedArx }
+tasks.named('preDebugBuild').configure { dependsOn intelAudio }
+tasks.withType(Test).configureEach {
+    dependsOn prepareEmbeddedArx
+    // The pinned suite checks actual UI layout and Anime4K shader resources.
+    workingDir(arxBuild)
 }
