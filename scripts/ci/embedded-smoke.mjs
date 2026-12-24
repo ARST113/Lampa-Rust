@@ -89,7 +89,7 @@ try {
   assert.equal(caps.available, true);
   assert.equal(caps.backend, "media3", "must be the embedded Media3 reference backend");
   const launched = report("launch", await call("native_player_play", {
-    url: `${origin}/fixture.mp4`, title: "ARX embedded CI", startTime: 7,
+    url: `${origin}/fixture.mp4`, title: "ARX embedded CI", mimeType: "video/mp4", startTime: 7,
     headers: {"X-Embedded-Test": "arx-ci"}, autoplay: true,
     subtitles: [{url:`${origin}/fixture.srt`, label:"CI subtitle", language:"en", mimeType:"application/x-subrip", default:true}],
   }));

@@ -46,6 +46,8 @@ class MainActivity : TauriActivity() {
   private var backDownTime = 0L
   private var hideFabRunnable: Runnable? = null
   private var cardsReady = false
+  private var cardsProbeGeneration = 0L
+  private var cardsProbe: Runnable? = null
   private val uiHandler = Handler(Looper.getMainLooper())
   private val historyPreferences by lazy {
     getSharedPreferences(HISTORY_PREFERENCES, Context.MODE_PRIVATE)
@@ -71,19 +73,60 @@ class MainActivity : TauriActivity() {
     webView.post {
       if (lampaFab == null) installFab()
       showFab(blink = true)
+      startCardsProbe(webView)
     }
   }
 
-  override fun onWebViewTitleChanged(webView: WebView, title: String) {
-    if (title != CARDS_READY_TITLE || cardsReady) return
-    cardsReady = true
-    scheduleFabAutoHide()
-  }
-
-  override fun onWebViewPageStarted(webView: WebView, url: String) {
+  // Wry 0.57 exposes history notifications, not a title/page-start override.
+  // Read only Lampa's own persistent cards flag; never replace the WebViewClient.
+  override fun onWebViewHistoryChanged(webView: WebView) {
+    super.onWebViewHistoryChanged(webView)
+    if (this.webView !== webView) return
     cardsReady = false
     hideFabRunnable?.let(uiHandler::removeCallbacks)
     hideFabRunnable = null
+    startCardsProbe(webView)
+  }
+
+  private fun stopCardsProbe() {
+    cardsProbeGeneration++
+    cardsProbe?.let(uiHandler::removeCallbacks)
+    cardsProbe = null
+  }
+
+  private fun startCardsProbe(browser: WebView) {
+    stopCardsProbe()
+    if (cardsReady) return
+    val generation = cardsProbeGeneration
+    val start = android.os.SystemClock.elapsedRealtime()
+    fun active(): Boolean = generation == cardsProbeGeneration && webView === browser &&
+      !isFinishing && !isDestroyed && !cardsReady &&
+      lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+      android.os.SystemClock.elapsedRealtime() - start < 90_000L
+    val probe = object : Runnable {
+      override fun run() {
+        if (!active()) return
+        val url = browser.url
+        val interval = if (android.os.SystemClock.elapsedRealtime() - start < 8_000L) 500L else 1_500L
+        if (url.isNullOrEmpty() || url == "about:blank") {
+          uiHandler.postDelayed(this, interval)
+          return
+        }
+        val query = "window.location.href === ${JSONObject.quote(url)} && window.__LAMPA_CARDS_READY__ === true"
+        browser.evaluateJavascript(query) { ready ->
+          if (!active() || browser.url != url) return@evaluateJavascript
+          if (ready == "true") {
+            cardsReady = true
+            cardsProbe = null
+            scheduleFabAutoHide()
+          } else {
+            uiHandler.postDelayed(this, interval)
+          }
+        }
+      }
+    }
+    cardsProbe = probe
+    if (active()) uiHandler.postDelayed(probe, 300L)
   }
 
   override fun onResume() {
@@ -94,16 +137,18 @@ class MainActivity : TauriActivity() {
   override fun onPostResume() {
     super.onPostResume()
     if (menuPanel == null && addressPanel == null) restoreWebViewFocus()
-    uiHandler.post { showFab(blink = true) }
+    uiHandler.post { showFab(blink = true); webView?.let(::startCardsProbe) }
   }
 
   override fun onPause() {
+    stopCardsProbe()
     dismissLampaMenu(restoreFocus = false)
     hideFab()
     super.onPause()
   }
 
   override fun onDestroy() {
+    stopCardsProbe()
     uiHandler.removeCallbacksAndMessages(null)
     menuPanel?.let { (it.parent as? ViewGroup)?.removeView(it) }
     menuPanel = null
@@ -387,6 +432,7 @@ class MainActivity : TauriActivity() {
       } else {
         hideKeyboard(input)
         rememberAddress(normalizedUrl)
+        stopCardsProbe()
         cardsReady = false
         browser.evaluateJavascript(loadAddressScript(normalizedUrl)) {}
         dismissAddressPanel()
@@ -563,7 +609,6 @@ class MainActivity : TauriActivity() {
     private const val HISTORY_PREFERENCES = "lampa_address_history"
     private const val HISTORY_KEY = "urls"
     private const val MAX_HISTORY = 10
-    private const val CARDS_READY_TITLE = "__LAMPA_CARDS_READY__"
     private const val FAB_AUTO_HIDE_MS = 15_000L
   }
 }

@@ -785,8 +785,8 @@ object NativePlayer : Application.ActivityLifecycleCallbacks {
         val context = host ?: application
             ?: throw PlayerException("Android application context is unavailable")
         val intent = Intent(context, LampaPlayerActivity::class.java).apply {
-            setData(current.uri)
-            current.mimeType?.let(::setType)
+            // Android's setType clears data; keep both when a source declares its MIME.
+            setDataAndType(current.uri, current.mimeType)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             putExtra(ReferencePlayerActivity.EXTRA_LAMPA_GENERATION, generation)
             putExtra(ReferencePlayerActivity.EXTRA_LAMPA_START_MS, current.startTimeMs)

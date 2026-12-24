@@ -26,7 +26,7 @@ mkdir -p out/android-ci
 # the requested ABI and the actual Lampa Rust JNI library, never the source APK.
 python3 - "$ABI" <<'PY'
 from pathlib import Path
-import shutil, sys, zipfile
+import shutil, struct, sys, zipfile
 abi = sys.argv[1]
 outputs = Path('src-tauri/gen/android/app/build/outputs/apk')
 matches = []
@@ -46,6 +46,26 @@ with zipfile.ZipFile(apk) as z:
         raise SystemExit(f'Package {apk} is missing the embedded FFmpeg JNI library')
     if not any(n.startswith(f'lib/{abi}/') and 'dav1dJNI' in n for n in names):
         raise SystemExit(f'Package {apk} is missing the embedded AV1 JNI library')
+    if abi == 'arm64-v8a':
+        # zipalign covers file positions only. On 16 KiB Android devices
+        # every load segment of each bundled ELF must also be page-aligned.
+        for entry in sorted(n for n in names if n.startswith('lib/arm64-v8a/') and n.endswith('.so')):
+            data = z.read(entry)
+            if data[:6] != b'\x7fELF\x02\x01':
+                raise SystemExit(f'Not a little-endian 64-bit ELF: {entry}')
+            offset = struct.unpack_from('<Q', data, 32)[0]
+            size, count = struct.unpack_from('<HH', data, 54)
+            loads = []
+            for n in range(count):
+                pos = offset + size*n
+                tag, flags, foffset, vaddr, _, filesz, memsz, align = struct.unpack_from('<IIQQQQQQ', data, pos)
+                if tag == 1:
+                    if align < 16384 or (vaddr-foffset)%16384:
+                        raise SystemExit(f'ELF LOAD not 16 KiB aligned: {entry}: p_align={align}')
+                    loads.append(align)
+            if not loads:
+                raise SystemExit(f'ELF without load segments: {entry}')
+            print(f'16 KiB ELF PASS: {entry} ({len(loads)} load segments)')
 shutil.copyfile(apk, 'out/android-ci/lampa-debug.apk')
 print(apk)
 PY
