@@ -42,6 +42,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - uses: android-actions/setup-android@v3
       - name: Install Android SDK and aligned NDK
         run: |
           sdkmanager 'platforms;android-37' 'build-tools;35.0.0' 'ndk;27.2.12479018'
@@ -87,6 +88,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - uses: android-actions/setup-android@v3
       - uses: actions/download-artifact@v4
         with:
           name: lampa-embedded-x86_64
