@@ -3,7 +3,6 @@
   if (!root.__LAMPA_WINDOWS_TUBE__ || root.top !== root) return;
   const CLASS = "lampa-native-mpv";
   const READY = "lampa-native-mpv-ready";
-  const C = root.LampaPlayerCompat;
   const backend = root.LampaNativePlayer;
   const hidden = new Map();
   let active = null;
@@ -315,15 +314,51 @@
     return el;
   }
 
+  function acceptsSource(src) {
+    // Lampa selects the first matching tube. Our mpv runs with ytdl disabled,
+    // so leave YouTube pages to Lampa's own iframe even if mpv registered first.
+    let url;
+    try { url = new URL(src); } catch { return false; }
+    if (url.protocol === "file:") return true;
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    return !/(^|\.)(youtube\.com|youtu\.be)\.?$/i.test(url.hostname);
+  }
+
+  function deferTrailerCardFocus(L) {
+    if (!L.Listener?.follow || !L.Player.listener?.follow) return;
+    let pending = null;
+    L.Listener.follow("full", event => {
+      // Lampa sends "complite" just before activity.toggle(). Starting the
+      // card at that point switches to "content" and closes the active player.
+      if (event.type !== "complite" || !L.Player.opened?.()) return;
+      const slide = event.link?.activity;
+      if (!slide?.is_started || slide !== L.Activity?.active?.()?.activity ||
+          typeof slide.pause !== "function" || typeof slide.start !== "function") return;
+      const item = L.Player.playdata?.();
+      if (!item?.youtube || typeof item.url !== "string" ||
+          L.PlayerVideo.verifyTube?.(item.url)?.name !== "YouTube") return;
+      slide.pause();
+      pending = slide;
+    });
+    // "destroy" also fires between playlist items. Only resume on a real exit.
+    L.Player.listener.follow("close", () => {
+      const slide = pending;
+      pending = null;
+      if (slide && !slide.is_started && !slide.is_stopped && !L.Player.opened() &&
+          slide === L.Activity.active()?.activity) slide.start();
+    });
+  }
+
   function install() {
     const L = root.Lampa;
     if (!L?.PlayerVideo?.registerTube || !L.Player || !root.$ || !backend) return false;
     if (registered === L.PlayerVideo) return true;
-    L.PlayerVideo.registerTube({ name: "mpv", verify: src => /^(https?|file):/i.test(String(src)), create(callback) {
+    L.PlayerVideo.registerTube({ name: "mpv", verify: acceptsSource, create(callback) {
       if (active) active.destroy();
       const tube = createTube(L); active = tube;
       callback(tube); return root.$(tube);
     } });
+    deferTrailerCardFocus(L);
     registered = L.PlayerVideo;
     return true;
   }

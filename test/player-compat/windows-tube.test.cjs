@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const code = fs.readFileSync(path.join(__dirname, "../../src/compat/player/windows-tube.js"), "utf8");
 
-function harness() {
+function harness(setup) {
   const listeners = new Map(), commands = [], requests = [];
   let tube, nextId = 0;
   const document = {
@@ -16,7 +16,7 @@ function harness() {
   };
   const root = {
     __LAMPA_WINDOWS_TUBE__: true,
-    document, Event, DOMException, setTimeout, clearTimeout,
+    document, Event, DOMException, URL, setTimeout, clearTimeout,
     setInterval: () => 1, clearInterval() {}, addEventListener() {},
     $: el => el,
     Lampa: {
@@ -39,6 +39,7 @@ function harness() {
   };
   root.top = root;
   root.window = root;
+  setup?.(root.Lampa);
   vm.runInNewContext(code, root);
   const create = () => tube.create(() => {});
   const emit = (type, fields = {}, id = nextId) => {
@@ -47,8 +48,104 @@ function harness() {
       seeking: false, buffering: false, state: "playing", ...fields
     });
   };
-  return { create, emit, commands, requests };
+  return { create, emit, commands, requests, tube };
 }
+
+function movieCard(youtube = true) {
+  const events = new Map(), playerEvents = new Map();
+  const state = { opened: false, starts: 0, pauses: 0 };
+  const slide = {
+    is_started: true,
+    pause() { state.pauses++; this.is_started = false; },
+    start() { state.starts++; this.is_started = true; state.opened = false; },
+    // Lampa calls toggle synchronously after sending full:complite.
+    toggle() { if (this.is_started) this.start(); }
+  };
+  state.current = { component: "full", activity: slide };
+  harness(L => {
+    L.Activity = { active: () => state.current };
+    L.Listener = { follow: (type, callback) => events.set(type, callback) };
+    L.Player.listener = { follow: (type, callback) => playerEvents.set(type, callback) };
+    L.Player.opened = () => state.opened;
+    L.Player.playdata = () => ({ youtube, url: youtube ? "https://youtu.be/abcd" : "https://example.org/a.mp4" });
+    L.PlayerVideo.verifyTube = () => ({ name: youtube ? "YouTube" : "mpv" });
+  });
+  state.finish = () => {
+    events.get("full")?.({ type: "complite", link: { activity: slide } });
+    slide.toggle();
+  };
+  state.close = () => {
+    state.opened = false;
+    playerEvents.get("close")?.({});
+  };
+  return state;
+}
+
+test("a late movie card cannot close a playing trailer and resumes on Back", () => {
+  const card = movieCard();
+  card.opened = true;
+  card.finish();
+  assert.equal(card.opened, true);
+  assert.equal(card.starts, 0);
+  card.close();
+  card.close();
+  assert.equal(card.starts, 1);
+});
+
+test("closing the trailer never reactivates a card left during playback", () => {
+  const card = movieCard();
+  card.opened = true;
+  card.finish();
+  card.current = { component: "full", activity: {} };
+  card.close();
+  assert.equal(card.starts, 0);
+});
+
+test("a card finishing before playback or after Back starts normally", () => {
+  const card = movieCard();
+  card.finish();
+  card.opened = true;
+  card.close();
+  card.finish();
+  assert.equal(card.starts, 2);
+  assert.equal(card.pauses, 0);
+});
+
+test("native MPV playback does not change card focus handling", () => {
+  const card = movieCard(false);
+  card.opened = true;
+  card.finish();
+  assert.equal(card.pauses, 0);
+});
+
+test("YouTube trailers go to Lampa even when mpv registers first", () => {
+  const { tube } = harness();
+  const youtube = { name: "YouTube", verify: src => src.includes("youtube.com") || src.includes("youtu.be") };
+  for (const url of [
+    "https://www.youtube.com/watch?v=JeldQrJB4l4",
+    "https://m.youtube.com/watch?v=JeldQrJB4l4&t=5",
+    "https://youtube.com/embed/JeldQrJB4l4",
+    "http://youtu.be/JeldQrJB4l4?feature=shared",
+  ]) {
+    assert.equal([tube, youtube].find(candidate => candidate.verify(url)), youtube, url);
+  }
+});
+
+test("local files, proxies and direct streams still use mpv", () => {
+  const { tube } = harness();
+  for (const url of [
+    "file:///C:/movies/youtube.com.mkv",
+    "http://127.0.0.1:8090/watch?source=https://youtu.be/video",
+    "https://youtube.com.example.org/video.mpd",
+    "https://example.org/youtube.com/master.m3u8",
+    "https://rr1.googlevideo.com/videoplayback?id=abc",
+    "https://example.org/movie.mp4",
+  ]) assert.equal(tube.verify(url), true, url);
+  for (const url of ["magnet:?xt=abc", "blob:https://example.org/test", ""]) {
+    assert.equal(tube.verify(url), false, url);
+  }
+});
+
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function start(h) {
   const v = h.create();
