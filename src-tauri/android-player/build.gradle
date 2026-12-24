@@ -146,7 +146,8 @@ def intelAudio = tasks.register('extractArxIntelAudio', Sync) {
     into layout.buildDirectory.dir('generated/arxIntelAudio')
 }
 tasks.named('preBuild').configure { dependsOn prepareEmbeddedArx }
-tasks.named('preDebugBuild').configure { dependsOn intelAudio }
+// AGP registers variant tasks after the library build script is evaluated.
+tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn intelAudio }
 tasks.withType(Test).configureEach {
     dependsOn prepareEmbeddedArx
     // The pinned suite checks actual UI layout and Anime4K shader resources.
