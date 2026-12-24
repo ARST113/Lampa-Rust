@@ -5,7 +5,7 @@
 ## Сборка
 
 1. Получите обе рабочие копии: `git clone --recurse-submodules <URL-репозитория-Lampa>`. Для уже скачанного проекта: `git submodule update --init --recursive`.
-2. Нужны Node 24, Yarn из `package.json`, Git, JDK 21, Android SDK (platform 37, build-tools 35.0.0), NDK и Rust target для выбранной ABI. В Linux CI используется NDK 27.2 для библиотеки Rust приложения. Предсобранным ARX-кодекам перекомпиляция NDK не нужна.
+2. Нужны Node 24, Yarn из `package.json`, Git, JDK 21, Android SDK (platform 37.0, build-tools 35.0.0), NDK и Rust target для выбранной ABI. В Linux CI используется NDK 27.3 для библиотеки Rust приложения. Предсобранным ARX-кодекам перекомпиляция NDK не нужна.
 3. Для проверки только исходников (без Android SDK): `node scripts/prepare-arx-source.cjs`. Это не скачивает файлы: проверяется коммит, применяются патчи и создаётся `src-tauri/android-player/build/generated/embeddedArx/src/main`. Gradle делает это автоматически перед сборкой.
 4. После настройки Android SDK и Rust: `corepack enable`, `yarn install --immutable`. Для новой Linux-копии см. сборочный сценарий [build-embedded-android.sh](../scripts/ci/build-embedded-android.sh); он запускает Tauri CLI для получения сгенерированных файлов Android и собирает приложение, не только модуль плеера. На Windows прежние PowerShell-сценарии остаются в `scripts/`. Не запускайте повторно `tauri android init` поверх собственного MainActivity.
 5. Если Android Studio пишет об отсутствии `tauri.settings.gradle`, сначала один раз выполните сборку через Tauri CLI, как в шаге 4. Затем открывайте `src-tauri/gen/android`, а не standalone-проект в `vendor/arx-player`.
