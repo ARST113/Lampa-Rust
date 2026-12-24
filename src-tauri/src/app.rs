@@ -145,6 +145,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
             let window = builder.build()?;
             window.show()?;
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            if !crate::store::is_dev_profile() && !cfg!(debug_assertions) {
+                let updates = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                    if updates.get("autoUpdate").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        crate::windows_update::check().await;
+                    }
+                });
+            }
             window.set_focus()?;
             let target = parse_url(&lampa_url)?;
             let startup_window = window.clone();

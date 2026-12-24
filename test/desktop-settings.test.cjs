@@ -6,7 +6,7 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "../src/compat/desktop-settings.js"), "utf8");
 
-function fixture(hostname = "example.test") {
+function fixture(hostname = "example.test", windows = false) {
   const values = new Map([["player", "vlc"], ["player_iptv", "mpv"], ["player_torrent", "other"], ["history", "keep"]]);
   const calls = [];
   const components = [];
@@ -19,6 +19,8 @@ function fixture(hostname = "example.test") {
     listener: { follow(name, callback) { events[name] = callback; } },
   };
   const window = {
+    __LAMPA_WINDOWS_TUBE__: windows,
+    electronAPI: { store: { ...storage, get: async name => values.get(name) } },
     location: { protocol: "https:", hostname },
     localStorage: { setItem: (name, value) => values.set(name, value) },
     app_init_defaults: { device_name: "preserved", player: "other" },
@@ -72,4 +74,23 @@ test("local recovery document stays independent of the remote desktop settings p
   const f = fixture("tauri.localhost");
   assert.equal(f.values.get("player"), "vlc");
   assert.equal(f.components.length, 0);
+});
+
+test("Rust update controls persist the opt-out and dispatch manual checks", async () => {
+  const { window, values, params } = fixture("example.test", true);
+  const notices = [];
+  window.Lampa.Noty = { show: message => notices.push(message) };
+  window.electronAPI.checkAppUpdates = async () => ({ message: "checked" });
+  const button = name => params.find(p => p.param.name === name);
+  const toggle = button("tauri_auto_update");
+  let label;
+  toggle.onRender({ find: () => ({ text: text => { label = text; } }) });
+  await toggle.onChange();
+  assert.equal(values.get("autoUpdate"), false);
+  assert.equal(label, "Выключено");
+  await button("tauri_check_updates").onChange();
+  assert.equal(notices.at(-1), "checked");
+  assert.equal(values.get("autoUpdate"), false);
+  await toggle.onChange();
+  assert.equal(values.get("autoUpdate"), true);
 });

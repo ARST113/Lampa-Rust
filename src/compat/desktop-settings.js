@@ -71,6 +71,50 @@
         }).catch(() => {});
       },
     });
+    if (root.__LAMPA_WINDOWS_TUBE__) {
+      const api = root.electronAPI;
+      const notify = message => L.Noty?.show?.(message);
+      let checking = false;
+      let autoLabel;
+      let changing = false;
+      const showAuto = enabled => autoLabel?.text(enabled ? "Включено · при запуске" : "Выключено");
+      L.SettingsApi.addParam({
+        component: "tauri_desktop_app",
+        param: { name: "tauri_auto_update", type: "button" },
+        field: { name: "Автообновление Lampa Rust", description: "Проверять при запуске" },
+        onRender(element) {
+          autoLabel = element.find(".settings-param__descr");
+          api.store.get("autoUpdate").then(value => showAuto(value !== false)).catch(() => {});
+        },
+        async onChange() {
+          if (changing) return;
+          changing = true;
+          try {
+            const enabled = (await api.store.get("autoUpdate")) === false;
+            await api.store.set("autoUpdate", enabled);
+            showAuto(enabled);
+          } catch { notify("Не удалось сохранить настройку"); }
+          finally { changing = false; }
+        },
+      });
+      L.SettingsApi.addParam({
+        component: "tauri_desktop_app",
+        param: { name: "tauri_check_updates", type: "button" },
+        field: { name: "Проверить обновления", description: "Скачать и установить новую версию при наличии" },
+        onRender(element) {
+          api.getAppVersion().then(version => element.find(".settings-param__descr")
+            .text("Установлена " + version + " · скачать и установить новую версию при наличии")).catch(() => {});
+        },
+        async onChange() {
+          if (checking) return;
+          checking = true;
+          notify("Проверяем обновления Lampa Rust…");
+          try { notify((await api.checkAppUpdates()).message); }
+          catch { notify("Не удалось проверить обновления"); }
+          finally { checking = false; }
+        },
+      });
+    }
     L.Listener.follow("app", (event) => {
       if (event.type === "ready") enforceNative(L);
     });

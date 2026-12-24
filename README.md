@@ -4,7 +4,9 @@
 
 ## Установка
 
-Откройте [GitHub Releases](https://github.com/ARST113/Lampa-Rust/releases) и скачайте установщик Windows x64 с окончанием `-setup.exe`. После запуска укажите адрес своего интерфейса Lampa.
+Скачайте **[переносную версию Windows x64](https://github.com/ARST113/Lampa-Rust/releases/latest)** в формате ZIP. Распакуйте архив в доступную для записи папку и запустите `Lampa-Rust.cmd`. Профиль хранится в `LampaData`. Требуется Microsoft Edge WebView2 Runtime.
+
+В разделе «Настройки → Приложение Lampa» можно проверить обновления вручную или отключить автоматическую проверку при запуске. Обновления применяются при следующем запуске. [Как устроены обновления](docs/windows-updates.md).
 
 ## Сборка Windows x64
 

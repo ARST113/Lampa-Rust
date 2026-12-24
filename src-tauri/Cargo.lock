@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "lampa-desktop"
-version = "1.6.0-ac3.24"
+version = "1.6.0-ac3.25"
 dependencies = [
  "aes",
  "async-trait",
@@ -2067,6 +2067,7 @@ dependencies = [
  "pbkdf2",
  "regex",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -1,4 +1,6 @@
 mod app;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod windows_update;
 mod cloud;
 mod commands;
 mod error;

@@ -1,8 +1,6 @@
 use crate::error::AppError;
 use crate::state::{is_configured_url, normalize_http_url, parse_url, AppState};
-use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
 use tauri::{AppHandle, State, WebviewWindow};
 
 #[tauri::command]
@@ -145,69 +143,18 @@ pub async fn app_open_address_editor(
 
 #[tauri::command]
 pub async fn app_check_updates(
-    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, AppError> {
     state.require_trusted(&window)?;
-    if crate::store::resolve_portable_root().is_some() {
-        return Ok(json!({
-            "status": "manual",
-            "url": APP_RELEASES_URL,
-            "message": "Portable-версия обновляется вручную. Скачайте новый ZIP или EXE на странице GitHub Releases; папку LampaData сохраняйте."
-        }));
-    }
-    if crate::store::is_dev_profile() {
-        return Ok(json!({
-            "status": "unavailable",
-            "message": "Обновления доступны в установленной версии Lampa."
-        }));
-    }
-    #[cfg(target_os = "android")]
+
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        let _ = app;
-        return Ok(json!({
-            "status": "unavailable",
-            "message": "Автоматическое обновление Android-сборки не настроено."
-        }));
+        Ok(crate::windows_update::check().await)
     }
-
-    let current = app.package_info().version.to_string();
-    let current_version = parse_ac3_version(&current).ok_or_else(|| {
-        AppError::new(format!(
-            "Неподдерживаемый формат версии приложения: {current}"
-        ))
-    })?;
-    let latest = match latest_ac3_release().await {
-        Ok(release) => release,
-        Err(error) => {
-            tracing::warn!(%error, "Не удалось проверить обновления Lampa");
-            return Ok(json!({
-                "status": "error",
-                "message": "Не удалось проверить обновления. Проверьте подключение и повторите позже."
-            }));
-        }
-    };
-    let latest_version = parse_ac3_version(&latest.tag_name).ok_or_else(|| {
-        AppError::new(format!(
-            "GitHub вернул неподдерживаемую версию Lampa: {}",
-            latest.tag_name
-        ))
-    })?;
-
-    if latest_version > current_version {
-        Ok(json!({
-            "status": "manual",
-            "version": latest.tag_name,
-            "url": APP_RELEASES_URL,
-            "message": "Доступна новая версия Lampa. Автоматическая установка в Rust-сборке не настроена; скачайте установщик на странице GitHub Releases."
-        }))
-    } else {
-        Ok(json!({
-            "status": "up-to-date",
-            "version": current,
-            "message": "Установлена последняя версия Lampa."
-        }))
+    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+    {
+        Ok(json!({"status":"unavailable","message":"Обновления Lampa Rust доступны для Windows x64."}))
     }
 }
 
@@ -239,50 +186,9 @@ pub fn app_get_app_version(
     Ok(app.package_info().version.to_string())
 }
 
-const APP_RELEASES_URL: &str = "https://github.com/ARST113/lampa-desktop/releases";
-const APP_RELEASES_API: &str =
-    "https://api.github.com/repos/ARST113/lampa-desktop/releases?per_page=100";
-
 type Ac3Version = (u64, u64, u64, u64);
 
-#[derive(Deserialize)]
-struct GithubRelease {
-    tag_name: String,
-    draft: bool,
-}
-
-async fn latest_ac3_release() -> Result<GithubRelease, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("Lampa-Desktop-Updater")
-        .build()
-        .map_err(|error| format!("Не удалось создать HTTP-клиент: {error}"))?;
-    let response = client
-        .get(APP_RELEASES_API)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|error| format!("Запрос GitHub Releases не выполнен: {error}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!("GitHub Releases вернул HTTP {status}"));
-    }
-    let releases: Vec<GithubRelease> = response
-        .json()
-        .await
-        .map_err(|error| format!("Некорректный ответ GitHub Releases: {error}"))?;
-    releases
-        .into_iter()
-        .filter(|release| !release.draft)
-        .filter_map(|release| {
-            parse_ac3_version(&release.tag_name).map(|version| (version, release))
-        })
-        .max_by(|left, right| left.0.cmp(&right.0))
-        .map(|(_, release)| release)
-        .ok_or_else(|| "В GitHub Releases нет опубликованных сборок канала ac3".to_owned())
-}
-
-fn parse_ac3_version(value: &str) -> Option<Ac3Version> {
+pub(crate) fn parse_ac3_version(value: &str) -> Option<Ac3Version> {
     let value = value.strip_prefix('v').unwrap_or(value);
     let (core, prerelease) = value.split_once('-')?;
     let mut core = core.split('.');
