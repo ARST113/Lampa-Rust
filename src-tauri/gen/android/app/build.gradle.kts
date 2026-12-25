@@ -18,7 +18,7 @@ val packageJson = groovy.json.JsonSlurper()
     .parse(file("../../../../package.json")) as Map<*, *>
 
 android {
-    compileSdk = 36
+    compileSdk = 37
     buildToolsVersion = "35.0.0"
     namespace = "com.lampa.desktop"
     defaultConfig {

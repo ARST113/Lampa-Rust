@@ -1,0 +1,3 @@
+[submodule "arx-player"]
+	path = vendor/arx-player
+	url = https://github.com/ARST113/Arst-player-.git

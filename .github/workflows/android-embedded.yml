@@ -1,0 +1,123 @@
+name: Embedded ARX Android
+on:
+  push:
+    branches: ["android/embedded-arx-2.22.2"]
+  pull_request:
+    paths:
+      - '.github/workflows/android-embedded.yml'
+      - 'scripts/ci/**'
+      - 'src-tauri/android-player/**'
+      - 'src-tauri/gen/android/**'
+      - 'src-tauri/src/player/android.rs'
+      - 'vendor/arx-player/**'
+      - '.gitmodules'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64, triple: aarch64-linux-android, abi: arm64-v8a, flavor: Arm64 }
+          - { target: x86_64, triple: x86_64-linux-android, abi: x86_64, flavor: X86_64 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Android SDK and aligned NDK
+        run: |
+          # The installed SDK uses the modern package ID android-37.0, not android-37.
+          test -f "$ANDROID_HOME/platforms/android-37.0/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          test -x "$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          rustup target add '${{ matrix.triple }}'
+      - name: Check pinned upstream inputs
+        run: |
+          test "$(git -C vendor/arx-player rev-parse HEAD)" = 'bbe6953ff5739095bbae80a1aa7bfb96e4bf0fe3'
+          test -f vendor/arx-player/app/libs/lib-exoplayer-release.aar
+          test -f vendor/arx-player/app/libs/lib-ui-release.aar
+          test -z "$(git -C vendor/arx-player ls-files '*.smali' '*.apk')"
+          test -f vendor/arx-player/LICENSE
+      - name: Install JS tooling and run bridge unit tests
+        run: |
+          corepack enable
+          corepack yarn install --immutable
+          node --test test/player-compat/*.test.cjs
+      - name: Build actual Android Tauri app and embedded player
+        run: bash scripts/ci/build-embedded-android.sh '${{ matrix.target }}' '${{ matrix.abi }}' '${{ matrix.flavor }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lampa-embedded-${{ matrix.abi }}
+          path: out/android-ci/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-unit-tests-${{ matrix.abi }}
+          path: |
+            src-tauri/android-player/build/test-results/**/*.xml
+            src-tauri/gen/android/app/build/test-results/**/*.xml
+          retention-days: 7
+  emulator:
+    needs: build
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@v4
+        with:
+          name: lampa-embedded-x86_64
+          path: out/android-ci
+      - name: Prepare isolated emulator and synthetic fixture
+        run: |
+          (cd out/android-ci && sha256sum -c SHA256SUMS.txt)
+          command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          mkdir -p evidence/android-ci
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc2=size=480x270:rate=15 -t 90 -an -c:v libx264 -preset ultrafast -pix_fmt yuv420p -movflags +faststart evidence/android-ci/fixture.mp4
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-boot-timeout: 800
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash scripts/ci/embedded-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: integrated-android-smoke
+          path: evidence/android-ci/
+          retention-days: 7

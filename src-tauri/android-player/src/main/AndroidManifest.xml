@@ -69,6 +69,15 @@
             android:theme="@style/Theme.Player"
             tools:targetApi="n">
             <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
@@ -109,6 +118,11 @@
             android:supportsPictureInPicture="true"
             android:theme="@style/Theme.Player.Lampa"
             tools:targetApi="n" />
+
+        <activity
+            android:name="com.brouken.player.TorrentSearchActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <activity
             android:name="com.brouken.player.ErrorActivity"

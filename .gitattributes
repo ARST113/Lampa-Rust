@@ -1,1 +1,4 @@
 * text=auto eol=lf
+
+# Preserve patch context for source blobs that are already CRLF upstream.
+/src-tauri/android-player/patches/*.patch -text whitespace=cr-at-eol
