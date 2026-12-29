@@ -302,6 +302,15 @@ test("a pre-captured original Player.play is stopped by the create abort guard",
   assert.equal(harness.opened, false);
 });
 
+test("local files do not inherit HTTP defaults from the WebView", (t) => {
+  const { requestFromLampa } = setup(t).window.LampaCompatInitializer;
+  const url = "file:///C:/movies/clip.mkv";
+  assert.deepEqual(plain(requestFromLampa({ url }).headers), {});
+  // The backend must still validate any explicit headers supplied by plugins.
+  const headers = { "X-Test": "explicit" };
+  assert.deepEqual(plain(requestFromLampa({ url, headers }).headers), headers);
+});
+
 test("Lampa requests add missing WebView User-Agent and current-origin Referer", async (t) => {
   const harness = setup(t);
   await harness.lampa.Player.play({

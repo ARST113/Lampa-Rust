@@ -39,7 +39,7 @@ function harness(setup) {
   };
   root.top = root;
   root.window = root;
-  setup?.(root.Lampa);
+  setup?.(root.Lampa, root);
   vm.runInNewContext(code, root);
   const create = () => tube.create(() => {});
   const emit = (type, fields = {}, id = nextId) => {
@@ -211,6 +211,71 @@ test("buffering does not emit pause or play and recovery emits playing", () => {
     h.emit("timeupdate");
     assert.deepEqual(events, ["waiting", "playing"]);
   } finally { v.destroy(); }
+});
+
+test("only changes in valid ranges or cache counters trigger progress", () => {
+  const h = harness(), video = start(h);
+  let count = 0;
+  video.addEventListener("progress", () => { count++; });
+  try {
+    h.emit("timeupdate", { bufferedRanges: [[0, 3], [6, 9]], cacheBytes: 10 });
+    const old = video.buffered;
+    h.emit("timeupdate", { bufferedRanges: [[0, 3], [4, 4], null, [6, 9]] });
+    h.emit("timeupdate");
+    assert.equal(count, 1);
+    h.emit("timeupdate", { bufferedRanges: [[0, 3], [6, 10]] });
+    assert.equal(old.end(1), 9);
+    assert.equal(video.buffered.end(1), 10);
+    h.emit("timeupdate", { cacheBytes: 20 });
+    h.emit("timeupdate", { cacheBufferingState: 100 });
+    h.emit("timeupdate", { bufferedRanges: [] });
+    assert.equal(count, 5);
+    assert.equal(video.buffered.length, 0);
+  } finally { video.destroy(); }
+});
+
+test("stable player layers need no periodic scans and detach on close", () => {
+  let changes, resized, scheduled, reads = 0, polls = 0;
+  const watched = new Set(), resize = new Set();
+  const h = harness((_, root) => {
+    const player = {};
+    const panel = { contains: () => false, getBoundingClientRect: () => ({ width: 10, height: 10 }) };
+    root.document.body = { children: [player, panel], contains: el => el === player };
+    root.document.querySelector = () => player;
+    root.innerWidth = root.innerHeight = 100;
+    root.getComputedStyle = () => { reads++; return {}; };
+    root.MutationObserver = class {
+      constructor(fn) { changes = fn; }
+      observe(el) { watched.add(el); }
+      disconnect() { watched.clear(); }
+    };
+    root.ResizeObserver = class {
+      constructor(fn) { resized = fn; }
+      observe(el) { resize.add(el); }
+      unobserve(el) { resize.delete(el); }
+      disconnect() { resize.clear(); }
+    };
+    root.setTimeout = fn => { assert.ok(!scheduled); scheduled = fn; return 42; };
+    root.clearTimeout = id => { if (id === 42) scheduled = null; };
+    root.removeEventListener = () => {};
+    root.setInterval = (_, delay) => { if (delay === 250) polls++; return 1; };
+  });
+  const video = start(h);
+  try {
+    assert.equal(polls, 0);
+    assert.equal(watched.size, 2);
+    assert.equal(resize.size, 1);
+    const before = reads;
+    changes(); resized();
+    const run = scheduled;
+    scheduled = null;
+    run();
+    assert.equal(reads, before + 1);
+    changes();
+  } finally { video.destroy(); }
+  assert.equal(watched.size, 0);
+  assert.equal(resize.size, 0);
+  assert.equal(scheduled, null);
 });
 
 test("paused startup and old-session events are isolated", () => {

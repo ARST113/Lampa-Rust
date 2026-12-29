@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
-const EVENT_POLL_INTERVAL: f64 = 0.016;
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const TIMEUPDATE_INTERVAL: Duration = Duration::from_millis(120);
 const BACKEND: &str = "windows-libmpv";
 const LIBMPV_DLL: &str = "libmpv-2.dll";
@@ -134,7 +134,12 @@ impl PlayerHandle {
 
 enum WorkerCommand {
     Play(PreparedPlay, ResponseSender),
-    Action(String, Map<String, Value>, ResponseSender),
+    Action {
+        expected_session: Option<String>,
+        action: String,
+        params: Map<String, Value>,
+        response: ResponseSender,
+    },
     Status(ResponseSender),
     Stop(ResponseSender),
 }
@@ -348,37 +353,20 @@ pub fn command(
         };
     }
     let _operation = operation_lock();
-    let current = expected_session.as_ref().and_then(|_| {
-        runtime_snapshot().and_then(|(tx, _, _)| {
-            let (response_tx, response_rx) = response_channel();
-            tx.send(WorkerCommand::Status(response_tx)).ok()?;
-            receive(response_rx, "session validation")
-                .ok()
-                .and_then(|status| {
-                    status
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-        })
-    });
-    if let Some(expected) = expected_session.as_deref() {
-        match current {
-            Some(current) if current == expected => {}
-            Some(_) => return Err("ERR_STALE_SESSION: player session has changed".into()),
-            None => {
-                return Err(format!(
-                    "ERR_STALE_SESSION: native session {expected} is not active"
-                ))
-            }
-        }
-    }
-    let tx = runtime_snapshot()
-        .map(|(tx, _, _)| tx)
-        .ok_or_else(|| "ERR_NO_SESSION: there is no active native player".to_string())?;
+    let Some((tx, _, _)) = runtime_snapshot() else {
+        return Err(match expected_session {
+            Some(id) => format!("ERR_STALE_SESSION: native session {id} is not active"),
+            None => "ERR_NO_SESSION: there is no active native player".into(),
+        });
+    };
     let (response_tx, response_rx) = response_channel();
-    tx.send(WorkerCommand::Action(action, params, response_tx))
-        .map_err(|_| "ERR_PLAYER_STOPPED: native libmpv worker is unavailable".to_string())?;
+    tx.send(WorkerCommand::Action {
+        expected_session,
+        action,
+        params,
+        response: response_tx,
+    })
+    .map_err(|_| "ERR_PLAYER_STOPPED: native libmpv worker is unavailable".to_string())?;
     receive(response_rx, "command")
 }
 
@@ -409,18 +397,64 @@ pub fn status(_app: AppHandle, expected_session: Option<String>) -> Response {
     Ok(result)
 }
 
-/// Load the actual bundled DLL and inspect its FFmpeg decoder list. A missing
-/// or ABI-incompatible DLL is an explicit error, never a guessed capability.
+struct DecoderCache {
+    path: PathBuf,
+    size: u64,
+    modified: std::time::SystemTime,
+    capabilities: Value,
+}
+
+/// Keep one successful probe per process. Always resolve the actual DLL first,
+/// so removing or replacing it cannot silently select a different backend.
 pub fn capabilities(app: AppHandle) -> Response {
+    static CACHE: Mutex<Option<DecoderCache>> = Mutex::new(None);
     let dll = find_libmpv(&app)?;
-    let mut mpv = probe_mpv(&dll)?;
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cached_capabilities(&mut cache, &dll, probe_decoders)
+}
+
+fn cached_capabilities(
+    cache: &mut Option<DecoderCache>,
+    dll: &Path,
+    probe: impl FnOnce(&Path) -> Response,
+) -> Response {
+    let stamp = std::fs::metadata(dll)
+        .ok()
+        .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+    let Some((size, modified)) = stamp else {
+        *cache = None;
+        return probe(dll);
+    };
+    if let Some(hit) = cache {
+        if hit.path == dll && hit.size == size && hit.modified == modified {
+            return Ok(hit.capabilities.clone());
+        }
+    }
+    *cache = None;
+    let capabilities = probe(dll)?;
+    if capabilities["supported"] == true {
+        *cache = Some(DecoderCache {
+            path: dll.to_owned(),
+            size,
+            modified,
+            capabilities: capabilities.clone(),
+        });
+    }
+    Ok(capabilities)
+}
+
+fn probe_decoders(dll: &Path) -> Response {
+    let mut mpv = probe_mpv(dll)?;
     let version = mpv.get_string("mpv-version");
     let ffmpeg_version = mpv.get_string("ffmpeg-version");
-    let decoder_list = mpv
-        .get("decoder-list")
-        .and_then(|value| value.as_array().cloned())
+    let decoders = mpv.get("decoder-list");
+    let decoder_list = decoders
+        .as_ref()
+        .and_then(Value::as_array)
         .ok_or_else(|| "ERR_LIBMPV_CAPABILITIES: cannot read libmpv decoder-list".to_string())?;
-    let result = capabilities_data(version.as_deref(), ffmpeg_version.as_deref(), &decoder_list);
+    let result = capabilities_data(version.as_deref(), ffmpeg_version.as_deref(), decoder_list);
     mpv.destroy();
     Ok(result)
 }
@@ -869,6 +903,8 @@ struct Worker {
     state: String,
     ready_emitted: bool,
     last_tracks: Vec<TrackInfo>,
+    published_tracks: Value,
+    published_subtitles: Value,
     last_timeupdate: Option<Instant>,
 }
 
@@ -905,6 +941,8 @@ impl Worker {
             state: "idle".into(),
             ready_emitted: false,
             last_tracks: Vec::new(),
+            published_tracks: Value::Null,
+            published_subtitles: Value::Null,
             last_timeupdate: None,
         })
     }
@@ -931,7 +969,10 @@ impl Worker {
                 last_sync = Instant::now();
             }
 
-            let event = self.mpv.wait_event(EVENT_POLL_INTERVAL);
+            // Block on the command channel only when mpv has no work. Commands
+            // wake it immediately, and a burst of startup events drains without
+            // an extra timed wait per event. Check both queues on every pass.
+            let event = self.mpv.wait_event(0.0);
             if event.id != 0 {
                 self.on_event(&event);
             }
@@ -944,12 +985,32 @@ impl Worker {
             {
                 self.emit_timeupdate(true);
             }
-            match rx.recv_timeout(Duration::from_millis(1)) {
+            let wait = if event.id == 0 {
+                EVENT_POLL_INTERVAL
+            } else {
+                Duration::ZERO
+            };
+            match rx.recv_timeout(wait) {
                 Ok(WorkerCommand::Play(prepared, response)) => {
                     let _ = response.send(self.play(prepared));
                 }
-                Ok(WorkerCommand::Action(action, params, response)) => {
-                    let _ = response.send(self.action(&action, &params));
+                Ok(WorkerCommand::Action {
+                    expected_session,
+                    action,
+                    params,
+                    response,
+                }) => {
+                    // Validate on the owner immediately before execution. A separate
+                    // Status request would read every mpv property and rebuild all tracks.
+                    let result = if expected_session
+                        .as_ref()
+                        .is_some_and(|id| id != &self.session_id)
+                    {
+                        Err("ERR_STALE_SESSION: player session has changed".into())
+                    } else {
+                        self.action(&action, params)
+                    };
+                    let _ = response.send(result);
                 }
                 Ok(WorkerCommand::Status(response)) => {
                     let result = if self.session.started {
@@ -957,15 +1018,7 @@ impl Worker {
                     } else {
                         self.last_tracks.clear();
                         Ok(self.snapshot())
-                    }
-                    .and_then(|mut snapshot| {
-                        if let Some(object) = snapshot.as_object_mut() {
-                            object
-                                .insert("sessionGeneration".into(), json!(self.session.generation));
-                            object.insert("stale".into(), Value::Bool(false));
-                        }
-                        Ok(snapshot)
-                    });
+                    };
                     let _ = response.send(result);
                 }
                 Ok(WorkerCommand::Stop(response)) => {
@@ -1067,12 +1120,24 @@ impl Worker {
         self.state = "loading".into();
         self.ready_emitted = false;
         self.last_tracks.clear();
+        self.published_tracks = Value::Null;
+        self.published_subtitles = Value::Null;
         self.last_timeupdate = None;
         Ok(self.snapshot())
     }
 
-    fn action(&mut self, action: &str, params: &Map<String, Value>) -> Response {
-        let value = Value::Object(params.clone());
+    fn action(&mut self, action: &str, params: Map<String, Value>) -> Response {
+        let value = Value::Object(params);
+        // A stream can change tracks before the next property notification.
+        // Only selection commands need an up-to-date list for validation.
+        if self.session.started
+            && matches!(
+                action,
+                "audio_track" | "audio" | "subtitle_track" | "subtitle"
+            )
+        {
+            self.refresh_tracks()?;
+        }
         match action {
             "play" | "resume" => {
                 if !self.session.file_loaded {
@@ -1135,7 +1200,7 @@ impl Worker {
                     .as_mut()
                     .ok_or_else(|| "native video window is unavailable".to_string())?;
                 video.set_fullscreen(enabled)?;
-                self.emit("fullscreen", json!({"fullscreen": enabled}));
+                self.emit("fullscreen", &json!({"fullscreen": enabled}));
             }
             "set_rect" | "rect" => {
                 let rect = protocol::parse_rect(&value)?;
@@ -1151,7 +1216,7 @@ impl Worker {
                         .ok_or_else(|| "audio_track expects a stream index".to_string())?;
                 self.select_audio(&request)?;
                 self.refresh_tracks()?;
-                self.emit("tracks", self.track_data());
+                self.publish_tracks(false);
             }
             "subtitle_track" | "subtitle" => {
                 if value.get("subtitles").is_some() || value.get("url").is_some() {
@@ -1168,8 +1233,7 @@ impl Worker {
                             self.clear_external_subtitles();
                             self.select_subtitle(&TrackRequest::Off)?;
                             self.refresh_tracks()?;
-                            self.emit("tracks", self.track_data());
-                            self.emit("subtitle", self.subtitle_data());
+                            self.publish_tracks(true);
                             return Ok(self.snapshot());
                         }
                         return Err("subtitle command did not provide any subtitle files".into());
@@ -1229,8 +1293,7 @@ impl Worker {
                     self.select_subtitle(&request)?;
                 }
                 self.refresh_tracks()?;
-                self.emit("tracks", self.track_data());
-                self.emit("subtitle", self.subtitle_data());
+                self.publish_tracks(true);
             }
             "stop" => {
                 return Err("stop must be executed through the runtime shutdown command".into())
@@ -1457,7 +1520,7 @@ impl Worker {
                 if let Err(error) = self.refresh_tracks() {
                     self.emit_error("ERR_NATIVE_TRACKS", error, false);
                 } else {
-                    self.emit("tracks", self.track_data());
+                    self.publish_tracks(false);
                 }
             }
             EVENT_PROPERTY_CHANGE => {
@@ -1517,14 +1580,12 @@ impl Worker {
                 video.hide();
             }
             self.emit_error("ERR_NATIVE_TRACK_SELECTION", errors.join("; "), true);
-            self.emit("tracks", self.track_data());
-            self.emit("subtitle", self.subtitle_data());
+            self.publish_tracks(true);
             return;
         }
         // FILE_LOADED is not proof that the video output has a frame yet.
         self.state = "loading".into();
-        self.emit("tracks", self.track_data());
-        self.emit("subtitle", self.subtitle_data());
+        self.publish_tracks(true);
     }
 
     fn on_playback_restart(&mut self) {
@@ -1546,9 +1607,11 @@ impl Worker {
         }
         self.state = self.active_playback_state().into();
         self.ready_emitted = true;
-        self.emit("durationchange", self.playback_data());
-        self.emit("ready", self.playback_data());
-        self.emit_timeupdate(true);
+        let data = self.playback_data();
+        self.emit("durationchange", &data);
+        self.emit("ready", &data);
+        self.last_timeupdate = Some(Instant::now());
+        self.emit("timeupdate", &data);
     }
 
     fn on_end_file(&mut self, end: Option<mpv::EndFile>) {
@@ -1572,8 +1635,10 @@ impl Worker {
                 video.hide();
             }
         }
-        self.emit("durationchange", self.playback_data());
-        self.emit_timeupdate(true);
+        let data = self.playback_data();
+        self.emit("durationchange", &data);
+        self.last_timeupdate = Some(Instant::now());
+        self.emit("timeupdate", &data);
         if end_file_is_error(reason, error) {
             let message = if error < 0 {
                 self.mpv.error_string(error)
@@ -1582,7 +1647,7 @@ impl Worker {
             };
             self.emit(
                 "error",
-                json!({
+                &json!({
                     "code": "ERR_MPV_END_FILE",
                     "message": message,
                     "error": {"code": "ERR_MPV_END_FILE", "message": message},
@@ -1593,7 +1658,7 @@ impl Worker {
                 }),
             );
         } else if reason == END_FILE_REASON_EOF {
-            self.emit("ended", self.playback_data());
+            self.emit("ended", &data);
         }
     }
 
@@ -1608,7 +1673,7 @@ impl Worker {
         }
         match name {
             "time-pos" => self.emit_timeupdate(false),
-            "duration" => self.emit("durationchange", self.playback_data()),
+            "duration" => self.emit("durationchange", &self.playback_data()),
             "pause" => {
                 self.state = if self.paused_now() {
                     "paused"
@@ -1644,8 +1709,7 @@ impl Worker {
                             .position(|state| state.mpv_id == Some(sid))
                     });
                 }
-                self.emit("tracks", self.track_data());
-                self.emit("subtitle", self.subtitle_data());
+                self.publish_tracks(true);
             }
             "media-title" => {
                 if self.title.is_none() {
@@ -1661,15 +1725,11 @@ impl Worker {
     }
 
     fn active_playback_state(&self) -> &'static str {
-        if self.bool_property("seeking") == Some(true) {
-            "seeking"
-        } else if self.paused_now() {
-            "paused"
-        } else if self.bool_property("paused-for-cache") == Some(true) {
-            "buffering"
-        } else {
-            "playing"
-        }
+        playback_state(
+            self.bool_property("seeking") == Some(true),
+            self.paused_now(),
+            self.bool_property("paused-for-cache") == Some(true),
+        )
     }
 
     fn number_property(&self, name: &str) -> Option<f64> {
@@ -1711,18 +1771,19 @@ impl Worker {
         let seeking = self.session.started && self.bool_property("seeking") == Some(true);
         let buffering =
             self.session.started && self.bool_property("paused-for-cache") == Some(true);
+        let paused = self.paused_now();
         // Never allow an early play command or cache event to imply first-frame readiness.
         let state = if matches!(self.state.as_str(), "error" | "stopped" | "ended") {
             self.state.as_str()
         } else if !self.ready_emitted {
             "loading"
         } else {
-            self.active_playback_state()
+            playback_state(seeking, paused, buffering)
         };
         json!({
             "currentTime": current,
             "duration": duration,
-            "paused": self.paused_now(),
+            "paused": paused,
             "state": state,
             "fullscreen": self.video.as_ref().is_some_and(VideoWindow::is_fullscreen),
             "readyState": if !self.ready_emitted { 0 } else if seeking || buffering { 2 } else { 4 },
@@ -1779,41 +1840,23 @@ impl Worker {
             );
             object.insert("sessionGeneration".into(), json!(self.session.generation));
             object.insert("stale".into(), Value::Bool(false));
-        }
-        let track_data = self.track_data();
-        for key in ["tracks", "audio", "video", "subtitles"] {
-            if let Some(value) = track_data.get(key) {
-                data[key] = value.clone();
-            }
+            object.extend(self.track_data());
         }
         data
     }
 
-    fn track_data(&self) -> Value {
-        let embedded = self
-            .last_tracks
-            .iter()
-            .map(TrackInfo::to_json)
-            .collect::<Vec<_>>();
-        let audio = self
-            .last_tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Audio)
-            .map(TrackInfo::to_json)
-            .collect::<Vec<_>>();
-        let video = self
-            .last_tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Video)
-            .map(TrackInfo::to_json)
-            .collect::<Vec<_>>();
-        let mut subtitles = self
-            .last_tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Subtitle)
-            .map(TrackInfo::to_json)
-            .collect::<Vec<_>>();
-        let mut all = embedded;
+    fn track_data(&self) -> Map<String, Value> {
+        let mut all = Vec::with_capacity(self.last_tracks.len() + self.external_subtitles.len());
+        let (mut audio, mut video, mut subtitles) = (Vec::new(), Vec::new(), Vec::new());
+        for track in &self.last_tracks {
+            let value = track.to_json();
+            all.push(value.clone());
+            match track.kind {
+                TrackKind::Audio => audio.push(value),
+                TrackKind::Video => video.push(value),
+                TrackKind::Subtitle => subtitles.push(value),
+            }
+        }
         for (index, state) in self.external_subtitles.iter().enumerate() {
             let value = state
                 .subtitle
@@ -1821,10 +1864,33 @@ impl Worker {
             all.push(value.clone());
             subtitles.push(value);
         }
-        json!({"tracks": all, "audio": audio, "video": video, "subtitles": subtitles})
+        let mut data = Map::new();
+        data.insert("tracks".into(), Value::Array(all));
+        data.insert("audio".into(), Value::Array(audio));
+        data.insert("video".into(), Value::Array(video));
+        data.insert("subtitles".into(), Value::Array(subtitles));
+        data
     }
 
-    fn subtitle_data(&self) -> Value {
+    // FILE_LOADED, VIDEO_RECONFIG and track-list/aid/sid often describe the
+    // same selection. Compare the public payloads independently: a status read
+    // may refresh last_tracks before the corresponding notification arrives.
+    fn publish_tracks(&mut self, include_subtitles: bool) {
+        let tracks = Value::Object(self.track_data());
+        if tracks != self.published_tracks {
+            self.emit("tracks", &tracks);
+            self.published_tracks = tracks;
+        }
+        if include_subtitles {
+            let subtitles = self.subtitle_data(&self.published_tracks["subtitles"]);
+            if subtitles != self.published_subtitles {
+                self.emit("subtitle", &subtitles);
+                self.published_subtitles = subtitles;
+            }
+        }
+    }
+
+    fn subtitle_data(&self, subtitles: &Value) -> Value {
         let selected = self
             .selected_external
             .and_then(|index| self.external_subtitles.get(index));
@@ -1839,7 +1905,7 @@ impl Worker {
             "index": selected.map(|state| Value::from(state.subtitle.index))
                 .or_else(|| embedded.map(|track| Value::from(track.index))),
             "url": selected.map(|state| Value::String(state.subtitle.definition.url.clone())),
-            "subtitles": self.track_data()["subtitles"],
+            "subtitles": subtitles,
         })
     }
 
@@ -1855,14 +1921,14 @@ impl Worker {
             return;
         }
         self.last_timeupdate = Some(Instant::now());
-        self.emit("timeupdate", self.playback_data());
+        self.emit("timeupdate", &self.playback_data());
     }
 
     fn emit_error(&self, code: &str, message: impl Into<String>, fatal: bool) {
         let message = message.into();
         self.emit(
             "error",
-            json!({
+            &json!({
                 "code": code,
                 "message": message,
                 "error": {"code": code, "message": message},
@@ -1871,8 +1937,12 @@ impl Worker {
         );
     }
 
-    fn emit(&self, event: &str, data: Value) {
-        let envelope = event_envelope(&self.session_id, event, data);
+    fn emit(&self, event: &str, data: &Value) {
+        let envelope = NativeEvent {
+            session_id: &self.session_id,
+            event,
+            data,
+        };
         if let Err(error) = self.app.emit("native-player-event", envelope) {
             tracing::warn!(%error, event, "cannot emit native player event");
         }
@@ -1959,12 +2029,25 @@ fn end_file_is_error(reason: i32, error: i32) -> bool {
     reason == END_FILE_REASON_ERROR || error < 0
 }
 
-fn event_envelope(session_id: &str, event: &str, data: Value) -> Value {
-    json!({
-        "sessionId": session_id,
-        "type": event,
-        "data": data,
-    })
+#[derive(Clone, serde::Serialize)]
+struct NativeEvent<'a> {
+    #[serde(rename = "sessionId")]
+    session_id: &'a str,
+    #[serde(rename = "type")]
+    event: &'a str,
+    data: &'a Value,
+}
+
+fn playback_state(seeking: bool, paused: bool, buffering: bool) -> &'static str {
+    if seeking {
+        "seeking"
+    } else if paused {
+        "paused"
+    } else if buffering {
+        "buffering"
+    } else {
+        "playing"
+    }
 }
 
 fn next_session_id() -> String {
@@ -2093,6 +2176,39 @@ mod tests {
     }
 
     #[test]
+    fn decoder_cache_reuses_only_successes_for_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dll = dir.path().join("player.dll");
+        let other = dir.path().join("other.dll");
+        std::fs::write(&dll, b"a").unwrap();
+        std::fs::write(&other, b"a").unwrap();
+        let mut cache = None;
+        let ok = json!({"supported": true});
+        let unsupported = json!({"supported": false});
+        assert!(cached_capabilities(&mut cache, &dll, |_| Err("probe".into())).is_err());
+        assert_eq!(
+            cached_capabilities(&mut cache, &dll, |_| Ok(unsupported.clone())).unwrap(),
+            unsupported
+        );
+        assert_eq!(
+            cached_capabilities(&mut cache, &dll, |_| Ok(ok.clone())).unwrap(),
+            ok
+        );
+        assert_eq!(
+            cached_capabilities(&mut cache, &dll, |_| panic!("unexpected probe")).unwrap(),
+            ok
+        );
+        std::fs::write(&dll, b"changed").unwrap();
+        assert_eq!(
+            cached_capabilities(&mut cache, &dll, |_| Ok(json!({"supported": true, "v": 2})))
+                .unwrap()["v"],
+            2
+        );
+        assert!(cached_capabilities(&mut cache, &other, |_| Err("different DLL".into())).is_err());
+        assert!(cache.is_none());
+    }
+
+    #[test]
     fn capabilities_match_the_contract_and_report_real_ffmpeg_decoders() {
         let capabilities = capabilities_data(Some("mpv test"), Some("FFmpeg test"), &decoders());
         assert_eq!(capabilities["backend"], BACKEND);
@@ -2158,11 +2274,24 @@ mod tests {
 
     #[test]
     fn native_events_use_session_type_data_envelopes() {
-        let event = event_envelope("windows-7", "timeupdate", json!({"currentTime": 12.5}));
+        let event = serde_json::to_value(NativeEvent {
+            session_id: "windows-7",
+            event: "timeupdate",
+            data: &json!({"currentTime": 12.5}),
+        })
+        .unwrap();
         assert_eq!(event["sessionId"], "windows-7");
         assert_eq!(event["type"], "timeupdate");
         assert_eq!(event["data"]["currentTime"], 12.5);
         assert!(event.get("payload").is_none());
+    }
+
+    #[test]
+    fn playing_snapshot_prioritizes_seek_then_pause_then_buffering() {
+        assert_eq!(playback_state(true, true, true), "seeking");
+        assert_eq!(playback_state(false, true, true), "paused");
+        assert_eq!(playback_state(false, false, true), "buffering");
+        assert_eq!(playback_state(false, false, false), "playing");
     }
 
     #[test]

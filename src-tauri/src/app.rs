@@ -84,7 +84,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let state_path = crate::store::config_path(&handle).map_err(AppError::new)?;
             let state = Arc::new(AppState::load(state_path)?);
             let lampa_url = state.lampa_url();
-            let mut remote_origin = parse_url(&lampa_url)?;
+            let target = parse_url(&lampa_url)?;
+            let mut remote_origin = target.clone();
             remote_origin.set_path("");
             remote_origin.set_query(None);
             remote_origin.set_fragment(None);
@@ -143,6 +144,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }
             }
 
+            // Overlap DNS, connection and response headers with WebView creation.
+            // Only navigate once both have succeeded.
+            let startup_check = tauri::async_runtime::spawn(check_remote(target.clone()));
             let window = builder.build()?;
             window.show()?;
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -150,16 +154,27 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let updates = state.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-                    if updates.get("autoUpdate").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    if updates
+                        .get("autoUpdate")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true)
+                    {
                         crate::windows_update::check().await;
                     }
                 });
             }
             window.set_focus()?;
-            let target = parse_url(&lampa_url)?;
             let startup_window = window.clone();
             tauri::async_runtime::spawn(async move {
+                let check = startup_check
+                    .await
+                    .map_err(|error| AppError::new(error.to_string()))
+                    .and_then(|result| result);
                 let _guard = state.navigation_lock().lock().await;
+                // A manual address change takes priority over a slow startup probe.
+                if state.lampa_url() != lampa_url {
+                    return;
+                }
                 if startup_window.url().is_ok_and(|url| {
                     is_local_app_url(&url)
                         && url
@@ -168,7 +183,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 }) {
                     return;
                 }
-                if let Err(error) = load_remote(&startup_window, target.clone()).await {
+                if let Err(error) =
+                    check.and_then(|()| navigate_remote(&startup_window, target.clone()))
+                {
                     show_recovery(&startup_window, &target, &error.to_string());
                 }
             });
@@ -226,6 +243,11 @@ pub(crate) async fn load_remote(
     window: &tauri::WebviewWindow,
     target: Url,
 ) -> Result<(), AppError> {
+    check_remote(target.clone()).await?;
+    navigate_remote(window, target)
+}
+
+async fn check_remote(target: Url) -> Result<(), AppError> {
     // Finished is also emitted for WebView2 error documents. Check connectivity
     // before replacing the local editor; this is not a proof of UI readiness.
     let response = reqwest::Client::builder()
@@ -233,7 +255,7 @@ pub(crate) async fn load_remote(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| AppError::new(e.to_string()))?
-        .get(target.clone())
+        .get(target)
         .send()
         .await
         .map_err(|e| AppError::new(format!("Не удалось подключиться: {e}")))?;
@@ -243,6 +265,10 @@ pub(crate) async fn load_remote(
             response.status()
         )));
     }
+    Ok(())
+}
+
+fn navigate_remote(window: &tauri::WebviewWindow, target: Url) -> Result<(), AppError> {
     window
         .navigate(target)
         .map_err(|e| AppError::new(e.to_string()))

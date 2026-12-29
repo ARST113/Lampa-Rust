@@ -7,7 +7,8 @@
   const hidden = new Map();
   let active = null;
   let registered = null;
-  let sweepTimer;
+  let sweepTimer, layerObserver, sizeObserver;
+  let measured = new Set();
 
   function installStyle() {
     if (document.getElementById("lampa-native-mpv-style")) return;
@@ -25,20 +26,46 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  // Hide full-screen layers behind the real Lampa player, including the
-  // torrent picker. Restore their exact inline styles on exit.
+  function scheduleSweep() {
+    if (!layerObserver || sweepTimer != null) return;
+    sweepTimer = root.setTimeout(() => {
+      sweepTimer = null;
+      sweep();
+    }, 100);
+  }
+
+  // Watch only the ancestors and siblings of the player. Timeline updates
+  // inside the player must not cause a full style and geometry scan.
   function sweep() {
     const player = document.querySelector(".player");
-    if (!player || !document.body) return;
+    if (!document.body) return;
+    layerObserver?.disconnect();
+    const next = new Set(), layers = [];
     function inspect(el) {
       if (el === player || hidden.has(el)) return;
-      if (el.contains(player)) { Array.from(el.children).forEach(inspect); return; }
+      const ancestor = el.contains(player);
+      layerObserver?.observe(el, {
+        childList: ancestor, attributes: true, attributeFilter: ["class", "style", "hidden"]
+      });
+      if (ancestor) { Array.from(el.children).forEach(inspect); return; }
+      next.add(el);
+      if (!measured.has(el)) sizeObserver?.observe(el);
       const style = root.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return;
       const z = Number.parseInt(style.zIndex, 10) || 0;
       if (z > 50) return; // Lampa's own settings/track menus above the player
       const r = el.getBoundingClientRect();
       if (r.width < root.innerWidth * 0.5 || r.height < root.innerHeight * 0.5) return;
+      layers.push(el);
+    }
+    if (player && document.body.contains(player)) inspect(document.body);
+    else layerObserver?.observe(document.body, {
+      subtree: true, childList: true, attributes: true, attributeFilter: ["class"]
+    });
+    for (const el of measured) if (!next.has(el)) sizeObserver?.unobserve(el);
+    measured = next;
+    // Finish layout reads before writing any styles.
+    for (const el of layers) {
       const saved = {};
       for (const [key, val] of [["visibility", "hidden"], ["opacity", "0"], ["pointer-events", "none"]]) {
         saved[key] = [el.style.getPropertyValue(key), el.style.getPropertyPriority(key)];
@@ -46,20 +73,32 @@
       }
       hidden.set(el, saved);
     }
-    Array.from(document.body.children).forEach(inspect);
   }
 
   function enter() {
     installStyle();
     document.documentElement.classList.add(CLASS);
     document.documentElement.classList.remove(READY);
+    if (root.MutationObserver && root.ResizeObserver) {
+      layerObserver = new root.MutationObserver(scheduleSweep);
+      sizeObserver = new root.ResizeObserver(scheduleSweep);
+      root.addEventListener("resize", scheduleSweep);
+    } else {
+      sweepTimer = root.setInterval(sweep, 250);
+    }
     sweep();
-    clearInterval(sweepTimer);
-    sweepTimer = root.setInterval(sweep, 250);
   }
 
   function leave() {
-    clearInterval(sweepTimer);
+    if (layerObserver) {
+      root.clearTimeout(sweepTimer);
+      root.removeEventListener("resize", scheduleSweep);
+      layerObserver.disconnect();
+      sizeObserver.disconnect();
+      layerObserver = sizeObserver = null;
+    } else root.clearInterval(sweepTimer);
+    sweepTimer = null;
+    measured.clear();
     document.documentElement.classList.remove(CLASS, READY);
     hidden.forEach((saved, el) => {
       Object.entries(saved).forEach(([key, [val, priority]]) => {
@@ -135,16 +174,19 @@
       if (typeof event.state === "string") state.nativeState = event.state;
       if (typeof event.seeking === "boolean") state.seeking = !!state.seekIntent || event.seeking;
       if (typeof event.buffering === "boolean") state.buffering = event.buffering;
-      const previousRanges = JSON.stringify(state.buffered);
+      let changedRanges = false;
       const previousBytes = state.cacheBytes;
       const previousPercent = state.cacheBufferingState;
       if (Array.isArray(event.bufferedRanges)) {
-        state.buffered = event.bufferedRanges.filter(r => Array.isArray(r) &&
+        const ranges = event.bufferedRanges.filter(r => Array.isArray(r) &&
           Number.isFinite(r[0]) && Number.isFinite(r[1]) && r[0] >= 0 && r[1] > r[0]);
+        changedRanges = ranges.length !== state.buffered.length ||
+          ranges.some((r, i) => r[0] !== state.buffered[i][0] || r[1] !== state.buffered[i][1]);
+        if (changedRanges) state.buffered = ranges;
       }
       if ("cacheBytes" in event) state.cacheBytes = event.cacheBytes;
       if ("cacheBufferingState" in event) state.cacheBufferingState = event.cacheBufferingState;
-      if (previousRanges !== JSON.stringify(state.buffered) || previousBytes !== state.cacheBytes ||
+      if (changedRanges || previousBytes !== state.cacheBytes ||
           previousPercent !== state.cacheBufferingState) emit("progress");
       if (previousSeeking !== state.seeking) emit(state.seeking ? "seeking" : "seeked");
       if (previousPaused !== state.paused && state.ready && !state.ended) emit(state.paused ? "pause" : "play");

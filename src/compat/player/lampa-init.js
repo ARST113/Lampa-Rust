@@ -246,6 +246,9 @@
 
   function requestHeaders(headers, url) {
     var normalized = C.normalizeHeaders(headers);
+    // The native file reader rejects HTTP headers. Keep explicit plugin
+    // headers for validation, but never add WebView defaults to local files.
+    if (/^\s*file:/i.test(url)) return normalized;
     var names = Object.keys(normalized);
     function hasHeader(name) {
       return names.some(function (entry) {
