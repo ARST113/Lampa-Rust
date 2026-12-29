@@ -10,6 +10,44 @@
     try { root.localStorage.setItem(key, "inner"); } catch { /* unavailable storage */ }
   }
 
+  // The web client loads its preroll list during startup, before the first
+  // Player.create. Keep this preference local to the current Lampa site.
+  const quickStartKey = "lampa_rust_quick_start";
+  function quickStartEnabled() {
+    try {
+      const saved = root.localStorage.getItem(quickStartKey);
+      if (saved != null) return saved === "true";
+      return ["lampa.mx", "cf.lampa.mx"].includes(root.location.hostname);
+    } catch { return false; }
+  }
+
+  function isPrerollList(url) {
+    try {
+      const target = new URL(url, root.location.href);
+      const mirrors = root.Lampa?.Manifest?.cub_mirrors;
+      return (target.protocol === "https:" || target.protocol === "http:") &&
+        !target.username && !target.password && target.pathname === "/api/ad/get/preroll" &&
+        Array.isArray(mirrors) && mirrors.includes(target.host);
+    } catch { return false; }
+  }
+
+  if (root.__LAMPA_WINDOWS_TUBE__ && root.top === root && quickStartEnabled()) {
+    const xhr = root.XMLHttpRequest?.prototype;
+    const open = xhr?.open;
+    if (typeof open === "function") {
+      // Use the browser's normal XHR events for an empty local list. Leave
+      // banners, plugin-supplied VAST URLs and all media requests untouched.
+      const emptyList = "data:application/json," + encodeURIComponent('{"ad":[]}');
+      xhr.open = function (method, url) {
+        if (typeof url === "string" && url.includes("/api/ad/get/preroll") &&
+            typeof method === "string" && method.toUpperCase() === "GET" && isPrerollList(url)) {
+          arguments[1] = emptyList;
+        }
+        return open.apply(this, arguments);
+      };
+    }
+  }
+
   function openAddress() {
     return root.__TAURI__.core.invoke("app_open_address_editor").catch((error) => {
       root.Lampa?.Noty?.show?.(String(error?.message || error));
@@ -74,6 +112,26 @@
     if (root.__LAMPA_WINDOWS_TUBE__) {
       const api = root.electronAPI;
       const notify = message => L.Noty?.show?.(message);
+      let quickLabel;
+      const showQuickStart = () => quickLabel?.text(quickStartEnabled()
+        ? "Включено · без рекламной заставки Lampa перед видео"
+        : "Выключено · обычный запуск Lampa");
+      L.SettingsApi.addParam({
+        component: "tauri_desktop_app",
+        param: { name: "tauri_quick_start", type: "button" },
+        field: { name: "Быстрый старт видео", description: "Действует для текущего сайта после перезапуска" },
+        onRender(element) {
+          quickLabel = element.find(".settings-param__descr");
+          showQuickStart();
+        },
+        onChange() {
+          try {
+            root.localStorage.setItem(quickStartKey, String(!quickStartEnabled()));
+            showQuickStart();
+            notify("Изменение вступит в силу после перезапуска Lampa");
+          } catch { notify("Не удалось сохранить настройку"); }
+        },
+      });
       let checking = false;
       let autoLabel;
       let changing = false;
