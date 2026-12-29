@@ -2047,7 +2047,7 @@ dependencies = [
 
 [[package]]
 name = "lampa-desktop"
-version = "1.6.0-ac3.25"
+version = "1.6.0-ac3.26"
 dependencies = [
  "aes",
  "async-trait",
