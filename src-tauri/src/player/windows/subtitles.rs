@@ -1153,6 +1153,9 @@ mod tests {
                     Err(error) => panic!("cannot accept subtitle test request: {error}"),
                 }
             };
+            // On Windows an accepted socket can inherit the listener's nonblocking
+            // mode. Wait for the HTTP headers within the read timeout below.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
